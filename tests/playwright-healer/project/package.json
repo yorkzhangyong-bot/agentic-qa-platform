@@ -1,0 +1,8 @@
+{
+  "name": "playwright-healer-check",
+  "private": true,
+  "description": "A Playwright project for tests/playwright-healer/run.sh: Playwright's own healer agent, as its init-agents writes it, and its test MCP server.",
+  "devDependencies": {
+    "@playwright/test": "1.65.0"
+  }
+}

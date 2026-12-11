@@ -5,8 +5,9 @@ name: ci
 # write-summary.sh, fetch-spec.sh, install-deps.sh, install-browsers.sh, stage-agents.sh, run-agent.sh,
 # check-triage.sh, locator-check.sh, app-server.sh, the rules checked in the agent prompts, the workflows'
 # sparse platform checkout and check-platform-checkout.sh, report-defects.sh, load-app-env.sh, the triage eval with a
-# stub engine, and the agent permissions on the real Claude Code and OpenCode, driven by a fake model), and the
-# locator check end to end with a real Playwright and Chromium.
+# stub engine, and the agent permissions on the real Claude Code and OpenCode, driven by a fake model), the
+# locator check end to end with a real Playwright and Chromium, and Playwright's own healer agent (healer: playwright)
+# as its real init-agents writes it, with its test MCP server running the healer's loop headless.
 # No step calls a model API; the real triage eval is the manual eval-triage.yml.
 
 on:
@@ -34,7 +35,7 @@ jobs:
       - name: shellcheck
         run: |
           shellcheck --version
-          shellcheck scripts/*.sh tests/run-tests.sh tests/locator-probe/run.sh
+          shellcheck scripts/*.sh tests/run-tests.sh tests/locator-probe/run.sh tests/playwright-healer/run.sh
 
       - name: actionlint
         env:
@@ -190,6 +191,51 @@ jobs:
       # scripts/locator-check.sh must find one match, two unknown and two mismatches.
       - name: Locator check with a real browser
         run: bash tests/locator-probe/run.sh
+
+      - name: Save the Playwright browsers
+        if: steps.browsers.outputs.key != '' && steps.browser-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: ~/.cache/ms-playwright
+          key: ${{ steps.browsers.outputs.key }}
+
+  playwright-healer:
+    name: Playwright's healer agent (init-agents)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: "20"
+
+      # Chromium for the project's pinned Playwright, from the cache when it has been installed before. run.sh
+      # installs it with scripts/install-browsers.sh, which retries a failing apt.
+      - name: Playwright browsers cache key
+        id: browsers
+        env:
+          FRAMEWORK: playwright
+          BROWSERS: chromium
+        run: |
+          PLAYWRIGHT_VERSION="$(jq -r '.devDependencies["@playwright/test"] // .dependencies["@playwright/test"] // ""' \
+            tests/playwright-healer/project/package.json)" bash scripts/install-browsers.sh key
+
+      - name: Restore the Playwright browsers
+        id: browser-cache
+        if: steps.browsers.outputs.key != ''
+        uses: actions/cache/restore@v6
+        with:
+          path: ~/.cache/ms-playwright
+          key: ${{ steps.browsers.outputs.key }}
+
+      # healer: playwright with the real Playwright: stage-agents.sh stages the healer that `playwright init-agents`
+      # writes for each engine, and Playwright's test MCP server, as staged, runs the healer's loop headless.
+      - name: Playwright's healer with a real Playwright
+        run: bash tests/playwright-healer/run.sh
 
       - name: Save the Playwright browsers
         if: steps.browsers.outputs.key != '' && steps.browser-cache.outputs.cache-hit != 'true'

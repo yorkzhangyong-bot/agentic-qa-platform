@@ -5,12 +5,15 @@
 #
 # Environment:
 #   ENGINE           claude (default) | opencode
-#   AGENT            agent name: triage, healer, planner, generator or pr-writer (required)
+#   AGENT            agent name: triage, healer, planner, generator or pr-writer, or playwright-test-healer
+#                    (Playwright's healer, staged with HEALER=playwright) (required)
 #   PROMPT           the task for the agent (required)
 #   MAX_TURNS        turn budget (default 30)
 #   EXPECTED_OUTPUT  file the agent must write; the script fails if it is missing or empty afterwards
 #   PLATFORM_DIR     agentic-qa-platform checkout (default .agentic-qa); AGENT-RULES.md is read from there
-#   claude only:     ALLOWED_TOOLS (default Read,Edit,Write,Glob,Grep,Agent,Task), MCP_SERVER (default browser)
+#   claude only:     ALLOWED_TOOLS (default Read,Edit,Write,Glob,Grep,Agent,Task), MCP_SERVER (default browser):
+#                    the tools of that MCP server that the agent's tools: line lists are allowed too, and with any
+#                    of them the agent gets .mcp.json
 #   opencode only:   OPENCODE_MODEL (default deepseek/deepseek-flash), OPENCODE_SECONDS_PER_TURN (default 30)
 #
 # Credentials come from the environment: ANTHROPIC_API_KEY for claude; for opencode the key of the model's
@@ -37,8 +40,13 @@ case "$engine" in
     tools="${ALLOWED_TOOLS:-Read,Edit,Write,Glob,Grep,Agent,Task}"   # no Bash: .claude/settings.json governs it
     server="${MCP_SERVER:-browser}"
     mcp_args=(--strict-mcp-config)                                    # agents without browser tools get no MCP
-    if grep -qE "^tools:.*mcp__${server}__\*" "$agent_file"; then
-      tools="$tools,mcp__${server}__*"
+    # That server's tools as the agent's tools: line lists them: mcp__browser__* for the platform's agents, each
+    # tool by name for Playwright's healer (MCP_SERVER=playwright-test). In dontAsk mode a listed tool that isn't
+    # allowed here is refused.
+    listed="$(awk '/^tools:/ { sub(/^tools:/, ""); print; exit }' "$agent_file" | tr ',' '\n' | tr -d ' \t\r' \
+      | grep -E "^mcp__${server}__" | paste -sd , -)" || listed=""
+    if [ -n "$listed" ]; then
+      tools="$tools,$listed"
       mcp_args=(--mcp-config .mcp.json --strict-mcp-config)
     fi
     # --settings: Claude Code ignores the allow rules in a project's .claude/settings.json until someone accepts the
