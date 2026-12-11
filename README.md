@@ -85,7 +85,8 @@ test-and-heal.yml
                   app-server.sh start (without APP_ENV), run-agent.sh triage → results/triage.json,
                   app-server.sh stop, check-triage.sh (fails without a usable result),
                   write-summary.sh (with the classifications), upload "triage"
-  heal            app-server.sh start (without APP_ENV), run-agent.sh healer → results/heal-report.json,
+  heal            app-server.sh start (without APP_ENV), run-agent.sh healer → results/heal-report.json
+                  (with healer: playwright, Playwright's own healer agent instead; see Comparing healers),
                   app-server.sh stop, app-server.sh start (with APP_ENV), verification run, app-server.sh stop,
                   anti-cheat.sh, run-agent.sh pr-writer → PR_BODY.md, locator-check.sh (draft on a
                   changed element), open PR auto-heal/<run_id> (or update + comment on the open one)
@@ -212,6 +213,8 @@ OpenCode's known gaps:
 │   ├── app-server/              app.py: a stand-in app for the app-server.sh tests
 │   ├── locator-check/           tests before and after healing, a failing run, recorded probe output
 │   ├── locator-probe/           a TypeScript Playwright project: the locator check with a real browser (CI)
+│   ├── playwright-healer/       healer: playwright: stand-ins for Playwright's CLI and test MCP server, and a
+│   │                            project for the check with the real Playwright (CI)
 │   ├── platform-checkout/       check.py: the workflows' sparse platform checkout, its exclusions and coverage
 │   └── fetch-spec/              Spec Kit folder fixture + expected spec.md
 ├── evals/                       offline evaluations (evals/README.md): triage cases, sample project, runner
@@ -292,6 +295,7 @@ OpenCode's known gaps:
 | `playwright_browsers` | no | `""` | Playwright browsers to install, space-separated (`chromium`, `firefox`, `webkit`). Empty uses the framework config's `chromium`; set it if your Playwright config also runs Firefox or WebKit. Ignored for Cypress and Selenium. See [Installs and browsers](#installs-and-browsers). |
 | `triage_max_turns` | no | `15` | Turn budget for the triage agent. Exact on claude; emulated on opencode. |
 | `heal_max_turns` | no | `40` | Turn budget for the healer agent. Exact on claude; emulated on opencode. |
+| `healer` | no | `platform` | Healer agent of the `heal` job: `platform` (`agents/<framework>/healer.md`) or `playwright`, Playwright's own healer agent, generated at run time by the project's Playwright (framework `playwright` only). For comparing the two; the rest of the run stays the same. See [Comparing healers](#comparing-healers-healer-playwright). |
 | `defect_max_turns` | no | `20` | Turn budget for the defect-reporter agent. Exact on claude; emulated on opencode. |
 | `locator_renames` | no | `""` | Accessible-name changes the [locator check](#locator-check) accepts after healing, one `old -> new` per line (e.g. `Sign in -> Log in`). Each use is logged and marked in the PR. |
 | `report_defects` | no | `true` | Open a GitHub issue for each `REAL_BUG` failure, or comment on the open issue for it (see [Defect reporting](#defect-reporting)). |
@@ -359,6 +363,9 @@ How it runs:
     draft.
   - The pr-writer agent runs with 20 turns.
   - The job's timeout is 90 minutes.
+  - With `healer: playwright` the healer is Playwright's own; see
+    [Comparing healers](#comparing-healers-healer-playwright). With either healer, `results/provenance.json` in
+    the `auto-heal-results` artifact records which one ran, and the job summary names it.
 - **`report-defects`** runs alongside `heal`, only if `report_defects` is true and triage found `REAL_BUG` items. It
   gets `contents: read` and `issues: write`; see [Defect reporting](#defect-reporting).
 - **`verdict`** (opt-in with `enable_verdict`) runs last, only when the tests failed and triage succeeded. It reads
@@ -371,6 +378,53 @@ How it runs:
   that PR's branch and comments on the PR. Otherwise it opens a new PR on `auto-heal/<run_id>`, titled
   "Auto-heal: repair failing tests", with the label `auto-heal`.
 - **Concurrency.** One run per caller workflow and ref at a time. Later runs wait; nothing is cancelled.
+
+#### Comparing healers (`healer: playwright`)
+
+`healer: playwright` runs Playwright's own healer agent in the `heal` job instead of `agents/playwright/healer.md`,
+to compare the two, for example on the planted-bug benchmark. Only the healer changes. Triage still decides what is
+healed, so a `REAL_BUG` never goes to a healer. The verification run, anti-cheat, the locator check, the pull
+request, the defect reports and the verdict stay the same, and the healer runs on the same engine and model.
+
+- **Generated at run time, never kept here.** `stage-agents.sh` runs the project's own Playwright
+  (`node_modules/.bin/playwright`, the version its tests run with) as `playwright init-agents --loop=<engine>`, in
+  a temporary folder outside the repository. init-agents also writes a seed test and `specs/`, and neither reaches
+  the repository. With Playwright 1.65.0 it writes:
+  - `--loop=claude`: `.claude/agents/playwright-test-{generator,healer,planner}.md`, and `.mcp.json` with the
+    `playwright-test` server (`npx playwright run-test-mcp-server`);
+  - `--loop=opencode`: `.opencode/prompts/playwright-test-{generator,healer,planner}.md`, and `opencode.json` with
+    the same server and the three agents and their `tools` maps.
+- **What is staged.** Its healer, `playwright-test-healer`, takes the platform healer's place, and its test MCP
+  server takes the `browser` server's place (in the heal job only the healer uses MCP). Its prompt is staged as
+  generated, with these changes:
+  - Claude Code: the file loses `model: sonnet`, so the healer runs on the engine's model like the platform's
+    agents.
+  - OpenCode: the healer's entry becomes an agent file like the platform's (`mode: all`, `opencode_model`, the
+    prompt file as its body). Its `tools` map becomes rules that deny what it doesn't list and allow each
+    `playwright-test` tool it lists. Its `edit: true` and `write: true` allow nothing, so `opencode.json` still
+    limits its edits to the test directory, `results/` and `PR_BODY.md`.
+- **Its tools.** Read, Glob, Grep, Edit and Write, and the nine test MCP server tools it lists: `test_run`,
+  `test_debug`, `test_list`, `browser_snapshot`, `browser_evaluate`, `browser_generate_locator`,
+  `browser_console_messages`, `browser_network_request` and `browser_network_requests`. It runs tests through
+  `test_run` and `test_debug` and has no shell. The server's other tools, such as `browser_navigate` and
+  `browser_run_code_unsafe`, aren't offered to it. Claude Code 2.1.283 ignores the `LS` and `MultiEdit` it also
+  lists, which that version no longer has.
+- **The same rules.** `AGENT-RULES.md` is appended on Claude Code and staged as `AGENTS.md` on OpenCode. The
+  `/proc` and outside-the-workspace denies, the sparse platform checkout and its check apply to it as to every
+  agent, and `tests/engine-permissions/` checks them for this healer too. Its prompt tells it to fix assertions
+  and expected values, or to mark a test `test.fixme()` when it can't fix it. `AGENT-RULES.md` forbids both, and
+  `anti-cheat.sh` fails the job if it does either. `AGENT-RULES.md` also describes the `browser` server and a
+  restricted shell, which this healer doesn't have.
+- **Its task.** The same as the platform healer's: heal the `SELECTOR_DRIFT` items in `results/triage.json`. The
+  task also gives the shape of `results/heal-report.json`. The pr-writer and the verdict read that file, and
+  Playwright's instructions don't mention it.
+- **Provenance.** `results/provenance.json` records:
+  - which healer ran, and on which engine and model;
+  - the SHA-256 of the staged agent file;
+  - for Playwright's healer, also the Playwright version, the `init-agents` command, the SHA-256 of each
+    generated file it came from, and what staging changed.
+
+  The staging step keeps it as a step output, out of the agents' reach, until the job summary writes it.
 
 ### `generate-tests.yml`
 
@@ -937,6 +991,15 @@ These are **not** detected by the scripts and must be checked by the reviewer (t
     `/proc/self/environ`, `cat`, `head`, `tail`, `grep` and `less` on it, `ls /proc`, and a shell glob
     (`/pr*/self/environ`) that names `/proc` without writing it. The rules are a backstop: the two app phases
     are the protection.
+- **Playwright's healer gets the same limits** (`healer: playwright`; see
+  [Comparing healers](#comparing-healers-healer-playwright)). It may use only the tools its definition lists, and
+  of its test MCP server only those. The server's other tools aren't offered, `browser_run_code_unsafe` among
+  them, which would run code in the server's process. On OpenCode its `tools` map can't loosen the shared rules.
+  `tests/engine-permissions/check.py` runs it on both engines against a stand-in server. It must be able to run
+  `test_run` and `browser_snapshot`, and must not be offered the other tools or a shell. `/proc` must be refused
+  on both engines, and on OpenCode so must application source and paths outside the workspace. Its `test_run`
+  runs the tests in the server's process, with the agent step's environment, as `npx playwright test` does for the
+  platform's healer.
 - **Checkouts use `persist-credentials: false`**, so agents can't push with the workflow token. Only
   `create-pull-request` pushes, after the guardrails pass.
 - **App secrets (`APP_ENV`) never reach an agent step.** Only test runs get them, masked in the logs; see
@@ -981,8 +1044,22 @@ These are **not** detected by the scripts and must be checked by the reviewer (t
     - no workflow, config, script or template installs browsers without naming them;
   - `stage-agents.sh`: staging is checked for both engines, including the tools each agent may use, that an
     OpenCode agent file allows nothing, and that the rules for shell metacharacters deny on both engines (in
-    OpenCode, after every allow rule);
-  - `run-agent.sh`: the command lines are checked with stub `claude` / `opencode` executables;
+    OpenCode, after every allow rule). Then `HEALER`, with a stand-in for the project's Playwright CLI
+    (`tests/playwright-healer/fake_playwright.py`). Its `init-agents` writes what Playwright 1.65.0's writes, with
+    stand-in prompts:
+    - by default, and with `HEALER=platform`, the staging must be the platform's healer exactly as before, with
+      Playwright never called;
+    - with `HEALER=playwright`, for each engine, Playwright's healer must take the platform healer's place. No
+      staged agent may hold the platform healer's prompt. `init-agents` must run with the engine's loop, in a
+      temporary folder outside the repository that is gone afterwards. Playwright's MCP server must be staged
+      alone, the provenance must be right, and the changes must be exactly the documented ones;
+    - a failed `init-agents`, a missing healer, a healer tool of another server, no Playwright in the project,
+      another framework and an unknown `HEALER` must fail and stage nothing;
+  - `run-agent.sh`: the command lines are checked with stub `claude` / `opencode` executables, Playwright's healer's
+    too (its listed MCP tools allowed by name);
+  - `test-and-heal.yml`'s `healer` input: it must default to `platform` and be checked first. Unless it is
+    `playwright`, the heal step must run the platform's healer with its task unchanged. Triage, the defect reports
+    and the verdict must not depend on it;
   - `load-app-env.sh`: each `tests/load-app-env/*.env` must load its `*.expected` or fail on the lines its header
     names; no value may be printed outside `::add-mask::`; and no agent step or job-wide env in the workflows may
     get `APP_ENV`;
@@ -1041,8 +1118,9 @@ These are **not** detected by the scripts and must be checked by the reviewer (t
     by a fake model, must refuse chained, substituted, expanded and redirected commands, and must still run the
     test command. They must refuse a file outside the repository, and `/proc` on every route (the read, grep and
     glob tools; `cat`, `head`, `tail`, `grep`, `less` and `ls` on `/proc`, also through a shell glob), and the
-    agent must then still write its result; see [Security](#security). Skipped for an engine that isn't
-    installed, unless `REQUIRE_ENGINES=1`.
+    agent must then still write its result; see [Security](#security). Playwright's healer, staged with
+    `HEALER=playwright` and a stand-in test MCP server, must be able to use the tools it lists, and only those, and
+    must hit the same refusals. Skipped for an engine that isn't installed, unless `REQUIRE_ENGINES=1`.
 - `.github/workflows/ci.yml` runs on every push and pull request:
   - `shellcheck` on the scripts;
   - `actionlint` on the workflows;
@@ -1051,7 +1129,11 @@ These are **not** detected by the scripts and must be checked by the reviewer (t
     the permission tests always run there;
   - the locator check end to end (`tests/locator-probe/run.sh`). A TypeScript Playwright project like the
     consumers' (its own fixtures, a page object, `expect` assertions) runs its healed tests in Chromium with the
-    probe preloaded. The PR section must then show one match, two unknown and two mismatches.
+    probe preloaded. The PR section must then show one match, two unknown and two mismatches;
+  - Playwright's healer with the real Playwright (`tests/playwright-healer/run.sh`). `stage-agents.sh` stages the
+    healer that `playwright init-agents` writes for each engine, and both engines' healers must get the same MCP
+    tools. The staged test MCP server must offer every one of them and run the healer's loop headless in Chromium:
+    `test_run` reports the drifted test, and `test_debug` pauses on its error with a page snapshot.
 - `.github/workflows/browser-install.yml` runs the Playwright browser install with apt down on a real runner. It
   runs when `scripts/install-browsers.sh`, `scripts/install-deps.sh`, `frameworks/*.json` or a workflow changes,
   and on demand (see [Installs and browsers](#installs-and-browsers)).

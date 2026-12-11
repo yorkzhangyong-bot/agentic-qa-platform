@@ -10,6 +10,8 @@ name: test-and-heal
 # Agents run on the selected engine (Claude Code or OpenCode) via scripts/stage-agents.sh and scripts/run-agent.sh.
 # With app_start_command the jobs start the app themselves (scripts/app-server.sh): the test job and the heal job's
 # verification run with the consumer's APP_ENV, the agents' steps without it.
+# With healer: playwright the heal job runs Playwright's own healer agent instead of the platform's, generated at run
+# time by the project's Playwright, to compare the two (e.g. on the planted-bug benchmark); the rest is the same.
 #
 #   config ──► test ──(failed)──► triage ──(SELECTOR_DRIFT)──► heal: healer → anti-cheat → pr-writer → PR
 #                                        └─(REAL_BUG)────────► report-defects: defect-reporter → issues
@@ -70,6 +72,10 @@ on:
         description: Turn budget for the healer agent (claude --max-turns; emulated with a time limit on opencode).
         type: number
         default: 40
+      healer:
+        description: Healer agent of the heal job. platform (the default) is agents/<framework>/healer.md. playwright is Playwright's own healer agent (framework playwright only), generated at run time by the project's Playwright (npx playwright init-agents for the engine) and run with Playwright's test MCP server, on the same engine and model, under the same rules (AGENT-RULES.md, the engine permissions); triage, verification, anti-cheat, the locator check, the pull request and the verdict stay the same. For comparing the two healers. Its provenance goes to results/provenance.json in the auto-heal-results artifact.
+        type: string
+        default: platform
       defect_max_turns:
         description: Turn budget for the defect-reporter agent (claude --max-turns; emulated with a time limit on opencode).
         type: number
@@ -182,6 +188,19 @@ jobs:
       TEST_DIR: ${{ inputs.test_dir || needs.config.outputs.default_test_dir }}
       APP_URL: ${{ inputs.app_url }}
     steps:
+      - name: Check the healer input
+        env:
+          HEALER: ${{ inputs.healer }}
+          FRAMEWORK: ${{ inputs.framework }}
+        run: |
+          case "$HEALER" in
+            platform) ;;
+            playwright)
+              [ "$FRAMEWORK" = playwright ] || { echo "::error::healer playwright is Playwright's own healer agent, so it needs framework playwright, not '$FRAMEWORK'."; exit 1; }
+              ;;
+            *) echo "::error::Unknown healer '$HEALER'. Use platform or playwright."; exit 1 ;;
+          esac
+
       - name: Check the app inputs
         if: inputs.app_start_command != ''
         env:
@@ -639,6 +658,7 @@ jobs:
       OPENCODE_MODEL: ${{ inputs.opencode_model }}
       PR_BASE: ${{ github.head_ref || github.ref_name }}
       MCP_TIMEOUT: "60000"
+      HEALER: ${{ inputs.healer }}
     steps:
       - name: Checkout the tested commit
         uses: actions/checkout@v7
@@ -777,8 +797,17 @@ jobs:
             claude --version
           fi
 
+      # With healer: playwright (HEALER), Playwright's healer agent takes the platform healer's place: the project's
+      # Playwright writes it here (playwright init-agents for the engine), with its test MCP server. The healer's
+      # provenance, which healer and for Playwright's the version and file hashes, is kept as this step's output, out
+      # of the agents' reach, until the job summary writes it to results/provenance.json.
       - name: Stage agents and engine config
-        run: bash "$PLATFORM_DIR/scripts/stage-agents.sh"
+        id: stage
+        env:
+          HEALER_PROVENANCE: ${{ runner.temp }}/healer-provenance.json
+        run: |
+          bash "$PLATFORM_DIR/scripts/stage-agents.sh"
+          echo "provenance=$(jq -c . "$HEALER_PROVENANCE")" >> "$GITHUB_OUTPUT"
 
       - name: Record base commits
         run: |
@@ -803,6 +832,9 @@ jobs:
           APP_READY_TIMEOUT: ${{ inputs.app_ready_timeout }}
         run: bash "$PLATFORM_DIR/scripts/app-server.sh" start
 
+      # healer: playwright runs Playwright's healer (playwright-test-healer) with the tools of its test MCP server
+      # (playwright-test) that it lists. It gets the same task, but its instructions know nothing of
+      # results/heal-report.json, which the pr-writer and the verdict read, so its task says what goes in it.
       - name: Heal selector drift (healer agent)
         id: heal
         env:
@@ -810,14 +842,25 @@ jobs:
           DEEPSEEK_API_KEY: ${{ inputs.engine == 'opencode' && secrets.DEEPSEEK_API_KEY || '' }}
           OPENROUTER_API_KEY: ${{ inputs.engine == 'opencode' && secrets.OPENROUTER_API_KEY || '' }}
           OPENAI_API_KEY: ${{ inputs.engine == 'opencode' && secrets.OPENAI_API_KEY || '' }}
-          AGENT: healer
+          AGENT: ${{ inputs.healer == 'playwright' && 'playwright-test-healer' || 'healer' }}
+          MCP_SERVER: ${{ inputs.healer == 'playwright' && 'playwright-test' || needs.config.outputs.mcp }}
           MAX_TURNS: ${{ inputs.heal_max_turns }}
           EXPECTED_OUTPUT: results/heal-report.json
           PROMPT: >-
             Heal the SELECTOR_DRIFT items in results/triage.json (ignore every other classification) and write
             results/heal-report.json as described in your instructions. Test dir: ${{ env.TEST_DIR }}. Framework config:
             .agentic-qa/frameworks/${{ inputs.framework }}.json. App URL: ${{ inputs.app_url || 'not provided' }}.
-        run: bash "$PLATFORM_DIR/scripts/run-agent.sh"
+          PLAYWRIGHT_HEALER_PROMPT: >-
+            Heal the SELECTOR_DRIFT items in results/triage.json (ignore every other classification). Test dir:
+            ${{ env.TEST_DIR }}. Framework config: .agentic-qa/frameworks/${{ inputs.framework }}.json. App URL:
+            ${{ inputs.app_url || 'not provided' }}. Then write results/heal-report.json, with one item for each
+            SELECTOR_DRIFT item: {"framework": "playwright", "items": [{"name": "<its name in results/triage.json>",
+            "file": "<the file you changed>", "status": "healed", "before": "<the code before>", "after": "<the code
+            after>", "why": "<one sentence>"}]}. status is healed when the test passes now, reverted when you undid
+            your change, and not_healed otherwise.
+        run: |
+          if [ "$HEALER" = playwright ]; then PROMPT="$PLAYWRIGHT_HEALER_PROMPT"; fi
+          bash "$PLATFORM_DIR/scripts/run-agent.sh"
 
       - name: Stop the app the healer used
         if: always() && inputs.app_start_command != ''
@@ -1038,14 +1081,21 @@ jobs:
           SELECTOR_DRIFT: ${{ needs.triage.outputs.selector_drift }}
           PR_URL: ${{ steps.pr.outputs.pull-request-url }}
           PR_OPERATION: ${{ steps.pr.outputs.pull-request-operation }}
+          PROVENANCE: ${{ steps.stage.outputs.provenance }}
         run: |
           # The triage job's summary lists every failure with its classification and reason.
           {
             echo "## Auto-heal (${FRAMEWORK}, engine ${ENGINE})"
             echo
             echo "SELECTOR_DRIFT failures handed to the healer: ${SELECTOR_DRIFT}"
+            if [ -n "$PROVENANCE" ]; then echo; echo "Healer: $(jq -r .summary <<< "$PROVENANCE")"; fi
             if [ -n "$PR_URL" ]; then echo; echo "Pull request (${PR_OPERATION:-unknown}): $PR_URL"; fi
           } >> "$GITHUB_STEP_SUMMARY"
+          # The healer's provenance, from the staging step's output: written before any agent ran, and kept from them.
+          if [ -n "$PROVENANCE" ]; then
+            mkdir -p results
+            jq . <<< "$PROVENANCE" > results/provenance.json
+          fi
 
       - name: Upload agent results
         if: always()

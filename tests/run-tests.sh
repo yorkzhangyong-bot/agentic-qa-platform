@@ -24,8 +24,23 @@
 #                    browsers, nothing for Cypress, other browsers refused, no Playwright, the cache key. And no
 #                    workflow, config, script or template installs browsers without naming them.
 #   stage-agents.sh  Staging for claude and for opencode in a scratch repo must produce the expected files.
+#                    HEALER, with a stand-in for the project's Playwright CLI (tests/playwright-healer/
+#                    fake_playwright.py, whose init-agents writes what Playwright 1.65.0's does, with stand-in
+#                    prompts): by default, and with HEALER=platform, the platform's healer exactly as before, with
+#                    Playwright never called; with HEALER=playwright, for each engine, Playwright's healer in place of
+#                    the platform's (whose prompt no staged agent holds), from init-agents with the engine's loop run
+#                    in a temporary folder outside the repository (gone afterwards, its seed test and specs/ never in
+#                    the repository), its MCP server alone, Claude Code's file without its model line, OpenCode's tools
+#                    map as deny rules that allow only its listed MCP tools, and the provenance (version, command,
+#                    hashes, changes). A failed init-agents, a missing healer, a healer tool of another server, no
+#                    Playwright in the project, another framework and an unknown HEALER fail and stage nothing.
 #   run-agent.sh     With stub `claude` / `opencode` executables, the expected command lines must be built, and a
-#                    missing EXPECTED_OUTPUT must fail the run.
+#                    missing EXPECTED_OUTPUT must fail the run. Playwright's healer gets its listed MCP tools by name
+#                    and .mcp.json, only with MCP_SERVER=playwright-test; the platform's healer isn't there to run.
+#   healer input     test-and-heal.yml: healer defaults to platform and is checked first; the heal step runs the
+#                    platform's healer with the framework's MCP server and its task unchanged unless healer is
+#                    playwright; the staging step keeps the provenance for results/provenance.json; triage, the defect
+#                    reports and the verdict don't depend on the healer.
 #   check-triage.sh  A triage.json that classifies every failure must pass, and one that classifies some of them
 #                    must pass with a warning. Nothing to triage, a missing failures.json, a missing, empty or broken
 #                    triage.json, one without an "items" array, and one that classifies none of the failures must
@@ -104,10 +119,14 @@
 #                    the workspace must be refused (`cat` on both engines; OpenCode's read and grep too, by its
 #                    external_directory rule), and the agent must then go on to write results/triage.json. With that
 #                    rule back at OpenCode's default "ask", the run must end at the refusal; OpenCode's folder for
-#                    truncated output must stay readable. Skipped when an engine isn't installed, unless
-#                    REQUIRE_ENGINES=1 (as in CI). The stage-agents.sh checks also cover the permission files: no allow
-#                    in an OpenCode agent file, the metacharacter denies after every allow rule, the same denies for
-#                    Claude Code, and external_directory denied in OpenCode.
+#                    truncated output must stay readable. Playwright's healer (HEALER=playwright, with the stand-in
+#                    init-agents and a stand-in test MCP server the engine starts as staged) may run the MCP tools it
+#                    lists (test_run, browser_snapshot), isn't offered the ones it doesn't (browser_run_code_unsafe,
+#                    browser_navigate) nor a shell, may write results/ and tests, and is refused /proc on both engines,
+#                    application source and paths outside the workspace on OpenCode. Skipped when an engine isn't
+#                    installed, unless REQUIRE_ENGINES=1 (as in CI). The stage-agents.sh checks also cover the
+#                    permission files: no allow in an OpenCode agent file, the metacharacter denies after every allow
+#                    rule, the same denies for Claude Code, and external_directory denied in OpenCode.
 #
 # Usage: bash tests/run-tests.sh          (exit code 0 when every check passes)
 set -euo pipefail
@@ -527,7 +546,7 @@ import sys
 root = pathlib.Path(sys.argv[1])
 files = [*sorted((root / ".github" / "workflows").glob("*.yml")), *sorted((root / "frameworks").glob("*.json")),
          *sorted((root / "scripts").rglob("*.sh")), *sorted((root / "templates").glob("*.yml")),
-         root / "tests" / "locator-probe" / "run.sh"]
+         root / "tests" / "locator-probe" / "run.sh", root / "tests" / "playwright-healer" / "run.sh"]
 named = re.compile(r'(chromium|firefox|webkit|"\$\{browsers\[@\]\}")(?![\w-])')
 bad = []
 for path in files:
@@ -656,6 +675,220 @@ PY
 done
 
 echo
+echo "stage-agents.sh, HEALER (Playwright's healer agent, from the stand-in tests/playwright-healer/fake_playwright.py)"
+mkdir -p "$work/tmp"
+pw_stage() {  # pw_stage <name> <engine> [VAR=value...]: stage-agents.sh in a fresh repository with the stand-in
+  # Playwright CLI (none with pw_cli=0); sets $code, and $pw_repo, $work/pw-<name>.{log,calls,provenance.json}
+  local name="$1" engine="$2"
+  shift 2
+  pw_repo="$work/pw-$name"
+  rm -rf "$pw_repo" "$work/pw-$name.calls" "$work/pw-$name.provenance.json"
+  mkdir -p "$pw_repo"
+  git -C "$pw_repo" init -q
+  if [ "${pw_cli:-1}" = 1 ]; then
+    mkdir -p "$pw_repo/node_modules/.bin"
+    printf '#!/usr/bin/env bash\nexec python3 %q "$@"\n' "$root/tests/playwright-healer/fake_playwright.py" \
+      > "$pw_repo/node_modules/.bin/playwright"
+    chmod +x "$pw_repo/node_modules/.bin/playwright"
+  fi
+  set +e
+  (cd "$pw_repo" && env ENGINE="$engine" FRAMEWORK=playwright PLATFORM_DIR="$root" TEST_DIR=e2e \
+    PLAYWRIGHT_MCP_VERSION=9.9.9 OPENCODE_MODEL=openrouter/test-model SKIP_MCP_WARMUP=1 TMPDIR="$work/tmp" \
+    FAKE_PLAYWRIGHT_LOG="$work/pw-$name.calls" HEALER_PROVENANCE="$work/pw-$name.provenance.json" "$@" \
+    bash "$root/scripts/stage-agents.sh" > "$work/pw-$name.log" 2>&1)
+  code=$?
+  set -e
+}
+pw_check() {  # pw_check <name> <engine> <healer>: the staged repository $work/pw-<name>, checked in Python
+  if python3 - "$root" "$work" "$1" "$2" "$3" > "$work/pw-check.log" 2>&1 <<'PY'
+import hashlib
+import json
+import pathlib
+import subprocess
+import sys
+
+root, work, name, engine, healer = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2]), *sys.argv[3:6]
+repo = work / f"pw-{name}"
+problems = []
+HEALER_MCP = ["browser_console_messages", "browser_evaluate", "browser_generate_locator", "browser_network_request",
+              "browser_network_requests", "browser_snapshot", "test_debug", "test_list", "test_run"]
+
+
+def expect(condition, message):
+    if not condition:
+        problems.append(message)
+
+
+def read(path):
+    return pathlib.Path(path).read_text(encoding="utf-8")
+
+
+def sha(path):
+    return hashlib.sha256(pathlib.Path(path).read_bytes()).hexdigest()
+
+
+calls_file = work / f"pw-{name}.calls"
+calls = [json.loads(line) for line in read(calls_file).splitlines()] if calls_file.exists() else []
+inits = [call for call in calls if call["args"][:1] == ["init-agents"]]
+provenance = json.loads(read(work / f"pw-{name}.provenance.json"))
+own = read(root / "agents" / "playwright" / "healer.md")
+own_marker = own.split("\n---\n", 1)[1].strip().splitlines()[0]   # the first line of the platform healer's prompt
+agent_dir = repo / (".claude/agents" if engine == "claude" else ".opencode/agents")
+staged = sorted(agent_dir.glob("*.md"))
+common = sorted((root / "agents" / "common").glob("*.md")) + sorted((root / "agents" / "playwright").glob("*.md"))
+if healer == "playwright":
+    # What the stand-in init-agents writes for this loop, written again here to compare with.
+    expected = work / f"pw-expected-{engine}"
+    expected.mkdir(exist_ok=True)
+    subprocess.run([sys.executable, str(root / "tests/playwright-healer/fake_playwright.py"), "init-agents",
+                    f"--loop={engine}"], cwd=expected, check=True, capture_output=True)
+    # init-agents ran once, with the engine's loop, through the project's CLI, in a temporary folder outside the
+    # repository that is gone afterwards; its seed test and specs/ never reached the repository.
+    expect(len(inits) == 1 and inits[0]["args"] == ["init-agents", f"--loop={engine}"], f"init-agents calls: {inits}")
+    folder = pathlib.Path(inits[0]["cwd"]).resolve() if inits else repo
+    expect(repo.resolve() not in (folder, *folder.parents), f"init-agents ran inside the repository: {folder}")
+    expect(not folder.exists(), f"init-agents' temporary folder is still there: {folder}")
+    leaked = [p for p in ("seed.spec.ts", "specs", "tests/seed.spec.ts", "e2e/seed.spec.ts") if (repo / p).exists()]
+    expect(not leaked, f"init-agents' files reached the repository: {leaked}")
+    # Playwright's healer in place of the platform's; the platform's other agents as usual.
+    expect(not (agent_dir / "healer.md").exists(), "the platform's healer.md was staged too")
+    others = [src for src in common if src.name != "healer.md"]
+    healer_file = agent_dir / "playwright-test-healer.md"
+    expect(healer_file.exists(), "Playwright's healer was not staged")
+    names = {p.name for p in staged}
+    if engine == "claude":
+        expect(names == {src.name for src in others} | {"playwright-test-healer.md"}, f"staged agents: {sorted(names)}")
+        for src in others:
+            expect(read(agent_dir / src.name) == read(src), f"{src.name} is not a copy of the platform agent")
+        generated = read(expected / ".claude/agents/playwright-test-healer.md")
+        expect(read(healer_file) == generated.replace("model: sonnet\n", ""),
+               "the staged healer is not Playwright's file without its model line:\n" + read(healer_file))
+        mcp = json.loads(read(repo / ".mcp.json"))
+        want = json.loads(read(expected / ".mcp.json"))["mcpServers"]["playwright-test"]
+        expect(mcp == {"mcpServers": {"playwright-test": want}}, f".mcp.json is not Playwright's server alone: {mcp}")
+        expect("/.claude/agents/playwright-test-healer.md" in read(repo / ".git/info/exclude").splitlines(),
+               ".git/info/exclude is missing the staged healer")
+        sources = {".claude/agents/playwright-test-healer.md", ".mcp.json"}
+        expect(any("model: sonnet" in change for change in provenance.get("changes", [])),
+               f"the provenance doesn't list the removed model line: {provenance.get('changes')}")
+    else:
+        expect(names == {"triage.md", "pr-writer.md", "defect-reporter.md", "planner.md", "generator.md",
+                         "playwright-test-healer.md"}, f"staged agents: {sorted(names)}")
+        text = read(healer_file)
+        head, _, body = text[4:].partition("\n---\n\n")
+        expect(body == read(expected / ".opencode/prompts/playwright-test-healer.md"),
+               "the staged healer's body is not Playwright's prompt file")
+        lines = head.splitlines()
+        expect(lines[:4] == ['description: "Stand-in for Playwright\'s playwright-test-healer"', "mode: all",
+                             'model: "openrouter/test-model"', "permission:"], f"front matter: {lines[:4]}")
+        # Its tools map as rules: what it doesn't list denied (bash, webfetch), then every tool of its MCP server, and
+        # only the listed ones allowed again, after that deny. Its edit: true and write: true allow nothing.
+        rules = [line.strip() for line in lines[4:]]
+        expect(rules == ['"bash": deny', '"webfetch": deny', '"playwright-test_*": deny']
+               + [f'"playwright-test_{tool}": allow' for tool in HEALER_MCP], f"permission rules: {rules}")
+        config = json.loads(read(repo / "opencode.json"))
+        want = json.loads(read(expected / "opencode.json"))["mcp"]["playwright-test"]
+        expect(config["mcp"] == {"playwright-test": want}, f"opencode.json mcp is not Playwright's server alone: {config['mcp']}")
+        shared = json.loads(read(root / "settings" / "opencode-permissions.json").replace("{TEST_DIR}", "e2e"))
+        expect(config["permission"] == shared["permission"], "opencode.json's permission rules differ from the platform's")
+        expect("tools" not in config and "agent" not in config, "Playwright's tools or agent map reached opencode.json")
+        for path in staged:
+            if path.name != "playwright-test-healer.md":
+                rules = read(path).split("\n---\n", 1)[0]
+                expect('"playwright-test_*": deny' in rules and "allow" not in rules,
+                       f"{path.name} must deny Playwright's MCP tools and allow nothing")
+        expect(read(repo / "AGENTS.md") == read(root / "AGENT-RULES.md"), "AGENTS.md is not a copy of AGENT-RULES.md")
+        sources = {"opencode.json", ".opencode/prompts/playwright-test-healer.md"}
+        expect(any("mode all" in change for change in provenance.get("changes", [])),
+               f"the provenance doesn't list the changed mode: {provenance.get('changes')}")
+    # Its provenance: the version, the command, the hash of each generated file it came from and of the staged file.
+    pw = provenance.get("playwright") or {}
+    expect(provenance.get("healer") == "playwright" and provenance.get("agent") == "playwright-test-healer"
+           and provenance.get("engine") == engine, f"provenance: {provenance}")
+    expect(pw.get("version") == "1.65.0" and pw.get("command") == f"playwright init-agents --loop={engine}",
+           f"provenance: {pw}")
+    expect(pw.get("files") == {rel: sha(expected / rel) for rel in sources}, f"provenance files: {pw.get('files')}")
+    expect(provenance.get("sha256") == sha(healer_file), "provenance sha256 is not the staged healer's")
+    expect("Playwright 1.65.0" in provenance.get("summary", ""), f"summary: {provenance.get('summary')}")
+else:
+    # The platform's healer, exactly as before: the stand-in Playwright was never called, nothing of Playwright's
+    # was staged, and the MCP config holds the framework's browser server alone.
+    expect(not calls, f"the project's Playwright was called: {calls}")
+    expect((agent_dir / "healer.md").exists() and not (agent_dir / "playwright-test-healer.md").exists(),
+           f"staged agents: {[p.name for p in staged]}")
+    servers = (json.loads(read(repo / ".mcp.json"))["mcpServers"] if engine == "claude"
+               else json.loads(read(repo / "opencode.json"))["mcp"])
+    expect(list(servers) == ["browser"], f"MCP servers: {list(servers)}")
+    expect(own_marker in read(agent_dir / "healer.md"), "the staged healer.md doesn't hold the platform's prompt")
+    expect(provenance.get("healer") == "platform" and provenance.get("agent") == "healer"
+           and provenance.get("source") == "agents/playwright/healer.md"
+           and provenance.get("source_sha256") == sha(root / "agents/playwright/healer.md")
+           and provenance.get("sha256") == sha(agent_dir / "healer.md") and "playwright" not in provenance,
+           f"provenance: {provenance}")
+    if engine == "claude":
+        expect(provenance["sha256"] == provenance["source_sha256"], "the staged healer.md is not a copy")
+# Nowhere does a staged agent hold the platform healer's prompt, unless it is the platform's healer.
+for path in staged:
+    if path.name != "healer.md":
+        expect(own_marker not in read(path), f"{path.name} holds the platform healer's prompt")
+print("\n".join(problems))
+sys.exit(1 if problems else 0)
+PY
+  then
+    ok "$1"
+  else
+    bad "$1" "$(cat "$work/pw-check.log")"$'\n'"$(cat "$work/pw-$1.log")"
+  fi
+}
+pw_fail() {  # pw_fail <name> <exit> <text>: the last pw_stage exited <exit>, said <text>, and staged nothing
+  if [ "$code" -eq "$2" ] && grep -qF -- "$3" "$work/pw-$1.log" && [ ! -e "$pw_repo/.claude" ] \
+      && [ ! -e "$pw_repo/.opencode" ] && [ ! -e "$pw_repo/.mcp.json" ] && [ ! -e "$pw_repo/opencode.json" ]; then
+    ok "$1"
+  else
+    bad "$1" "exit $code (want $2), want the text: $3"$'\n'"$(cat "$work/pw-$1.log")"$'\n'"$(ls -A "$pw_repo")"
+  fi
+}
+for engine in claude opencode; do
+  pw_stage "default-$engine" "$engine"
+  pw_check "default-$engine" "$engine" platform
+  pw_stage "platform-$engine" "$engine" HEALER=platform
+  if [ "$code" -eq 0 ] && diff -r -x .git "$work/pw-default-$engine" "$pw_repo" > "$work/pw-diff.log" \
+      && diff "$work/pw-default-$engine/.git/info/exclude" "$pw_repo/.git/info/exclude" >> "$work/pw-diff.log" \
+      && diff "$work/pw-default-$engine.provenance.json" "$work/pw-platform-$engine.provenance.json" >> "$work/pw-diff.log"; then
+    ok "healer-platform-stages-the-same-as-the-default-$engine"
+  else
+    bad "healer-platform-stages-the-same-as-the-default-$engine" "exit $code"$'\n'"$(cat "$work/pw-diff.log" "$work/pw-platform-$engine.log")"
+  fi
+  pw_stage "playwright-$engine" "$engine" HEALER=playwright
+  pw_check "playwright-$engine" "$engine" playwright
+  pw_stage "no-healer-$engine" "$engine" HEALER=playwright FAKE_PLAYWRIGHT_BREAK=no-healer
+  if [ "$engine" = claude ]; then
+    pw_fail "no-healer-$engine" 1 "wrote no .claude/agents/playwright-test-healer.md"
+  else
+    pw_fail "no-healer-$engine" 1 "wrote no agent playwright-test-healer in opencode.json"
+  fi
+  pw_stage "other-server-$engine" "$engine" HEALER=playwright FAKE_PLAYWRIGHT_BREAK=other-server
+  if [ "$engine" = claude ]; then
+    pw_fail "other-server-$engine" 1 "MCP tools of other servers than playwright-test: mcp__browser__browser_navigate"
+  else
+    pw_fail "other-server-$engine" 1 "can't turn into an OpenCode permission: 'browser*browser_navigate'"
+  fi
+done
+pw_stage init-agents-fails claude HEALER=playwright FAKE_PLAYWRIGHT_BREAK=fail
+pw_fail init-agents-fails 1 "playwright init-agents --loop=claude failed (Playwright 1.65.0)"
+pw_cli=0 pw_stage no-project-playwright claude HEALER=playwright
+pw_fail no-project-playwright 2 "HEALER=playwright needs the project's Playwright"
+pw_stage healer-playwright-needs-framework-playwright claude HEALER=playwright FRAMEWORK=cypress
+pw_fail healer-playwright-needs-framework-playwright 2 "FRAMEWORK must be playwright, not 'cypress'"
+pw_stage unknown-healer claude HEALER=copilot
+pw_fail unknown-healer 2 "unknown HEALER 'copilot' (expected platform or playwright)"
+if [ ! -s "$work/pw-healer-playwright-needs-framework-playwright.calls" ] && [ ! -s "$work/pw-unknown-healer.calls" ]; then
+  ok "refused-healers-never-call-playwright"
+else
+  bad "refused-healers-never-call-playwright" "$(cat "$work"/pw-healer-playwright-needs-framework-playwright.calls "$work"/pw-unknown-healer.calls 2> /dev/null)"
+fi
+
+echo
 echo "run-agent.sh"
 bin="$work/bin"
 mkdir -p "$bin"
@@ -673,11 +906,12 @@ STUB
   chmod +x "$bin/$stub"
 done
 run_case() {  # run_case <name> <expected exit> <expected args, joined with spaces, or -> <VAR=value>...
+  # Runs in $scratch, or in $run_dir when set.
   local name="$1" want_code="$2" want_args="$3" code
   shift 3
   rm -f "$work/args.txt"
   set +e
-  (cd "$scratch" && env PATH="$bin:$PATH" STUB_ARGS="$work/args.txt" PLATFORM_DIR="$root" PROMPT="Do the task." "$@" \
+  (cd "${run_dir:-$scratch}" && env PATH="$bin:$PATH" STUB_ARGS="$work/args.txt" PLATFORM_DIR="$root" PROMPT="Do the task." "$@" \
     bash "$root/scripts/run-agent.sh" > "$work/run.log" 2>&1)
   code=$?
   set -e
@@ -698,9 +932,87 @@ run_case claude-agent-without-mcp 0 \
 run_case opencode-agent 0 \
   "run --agent triage --model openrouter/test-model Do the task." \
   ENGINE=opencode AGENT=triage MAX_TURNS=7 OPENCODE_MODEL=openrouter/test-model EXPECTED_OUTPUT=results/triage.json
+# Playwright's healer (HEALER=playwright), as the heal job runs it: each tool of its MCP server that it lists is
+# allowed by name, and only then does it get .mcp.json (Playwright's server alone, see above).
+pw_tools="mcp__playwright-test__browser_console_messages,mcp__playwright-test__browser_evaluate"
+pw_tools+=",mcp__playwright-test__browser_generate_locator,mcp__playwright-test__browser_network_request"
+pw_tools+=",mcp__playwright-test__browser_network_requests,mcp__playwright-test__browser_snapshot"
+pw_tools+=",mcp__playwright-test__test_debug,mcp__playwright-test__test_list,mcp__playwright-test__test_run"
+run_dir="$work/pw-playwright-claude" run_case claude-playwright-healer 0 \
+  "-p Do the task. --agent playwright-test-healer --append-system-prompt-file $root/AGENT-RULES.md --settings $root/settings/claude-settings.json --allowedTools Read,Edit,Write,Glob,Grep,Agent,Task,$pw_tools --mcp-config .mcp.json --strict-mcp-config --permission-mode dontAsk --max-turns 40" \
+  ENGINE=claude AGENT=playwright-test-healer MCP_SERVER=playwright-test MAX_TURNS=40 EXPECTED_OUTPUT=results/heal-report.json
+run_dir="$work/pw-playwright-claude" run_case claude-playwright-healer-without-its-server 0 \
+  "-p Do the task. --agent playwright-test-healer --append-system-prompt-file $root/AGENT-RULES.md --settings $root/settings/claude-settings.json --allowedTools Read,Edit,Write,Glob,Grep,Agent,Task --strict-mcp-config --permission-mode dontAsk --max-turns 40" \
+  ENGINE=claude AGENT=playwright-test-healer MCP_SERVER=browser MAX_TURNS=40 EXPECTED_OUTPUT=results/heal-report.json
+run_dir="$work/pw-playwright-opencode" run_case opencode-playwright-healer 0 \
+  "run --agent playwright-test-healer --model openrouter/test-model Do the task." \
+  ENGINE=opencode AGENT=playwright-test-healer MAX_TURNS=40 OPENCODE_MODEL=openrouter/test-model EXPECTED_OUTPUT=results/heal-report.json
+run_dir="$work/pw-playwright-claude" run_case platform-healer-not-staged-with-healer-playwright 2 - \
+  ENGINE=claude AGENT=healer MAX_TURNS=40 EXPECTED_OUTPUT=results/heal-report.json
 run_case missing-output-fails 1 - ENGINE=claude AGENT=triage MAX_TURNS=7 EXPECTED_OUTPUT=results/triage.json STUB_WRITE=0
 run_case early-stop-with-output-passes 0 - ENGINE=opencode AGENT=healer MAX_TURNS=7 EXPECTED_OUTPUT=results/heal-report.json STUB_EXIT=3
 run_case unknown-engine-fails 2 - ENGINE=gemini AGENT=triage MAX_TURNS=7
+
+echo
+echo "test-and-heal.yml, healer input (platform by default; playwright changes the heal job's healer only)"
+if python3 - "$root/.github/workflows/test-and-heal.yml" > "$work/healer-input.log" 2>&1 <<'PY'
+import sys
+
+import yaml
+
+workflow = yaml.safe_load(open(sys.argv[1], encoding="utf-8"))
+problems = []
+
+
+def expect(condition, message):
+    if not condition:
+        problems.append(message)
+
+
+inputs = (workflow.get("on") or workflow.get(True))["workflow_call"]["inputs"]   # YAML 1.1 reads `on` as true
+expect(inputs.get("healer", {}).get("default") == "platform" and inputs["healer"].get("type") == "string",
+       f"the healer input must be a string, default platform: {inputs.get('healer')}")
+jobs = workflow["jobs"]
+check = next((s for s in jobs["test"]["steps"] if s.get("name") == "Check the healer input"), {})
+expect(jobs["test"]["steps"][0] is check and "playwright)" in check.get("run", "") and "platform)" in check.get("run", ""),
+       "the test job must check the healer input first")
+heal = jobs["heal"]
+expect(heal.get("env", {}).get("HEALER") == "${{ inputs.healer }}", "the heal job must pass the input on as HEALER")
+step = next((s for s in heal["steps"] if s.get("id") == "heal"), {})
+env = step.get("env", {})
+expect(env.get("AGENT") == "${{ inputs.healer == 'playwright' && 'playwright-test-healer' || 'healer' }}",
+       f"heal step AGENT: {env.get('AGENT')}")
+expect(env.get("MCP_SERVER") == "${{ inputs.healer == 'playwright' && 'playwright-test' || needs.config.outputs.mcp }}",
+       f"heal step MCP_SERVER: {env.get('MCP_SERVER')}")
+expect(env.get("PROMPT", "").startswith("Heal the SELECTOR_DRIFT items in results/triage.json (ignore every other "
+                                         "classification) and write results/heal-report.json as described in your "
+                                         "instructions."), "the platform healer's task changed")
+expect("results/heal-report.json" in env.get("PLAYWRIGHT_HEALER_PROMPT", "")
+       and env.get("PLAYWRIGHT_HEALER_PROMPT", "").startswith("Heal the SELECTOR_DRIFT items in results/triage.json "
+                                                               "(ignore every other classification)."),
+       "Playwright's healer must get the same task, and what goes in results/heal-report.json")
+expect('if [ "$HEALER" = playwright ]; then PROMPT="$PLAYWRIGHT_HEALER_PROMPT"; fi' in step.get("run", ""),
+       "only healer playwright may swap the task")
+stage = next((s for s in heal["steps"] if s.get("id") == "stage"), {})
+expect("HEALER_PROVENANCE" in stage.get("env", {}) and "provenance=" in stage.get("run", ""),
+       "the staging step must keep the healer's provenance as its output")
+summary = next((s for s in heal["steps"] if s.get("name") == "Job summary"), {})
+expect("results/provenance.json" in summary.get("run", ""), "the job summary must write results/provenance.json")
+# Triage, the defect reports and the verdict are the same for both healers.
+for name, job in jobs.items():
+    if name not in ("test", "heal"):
+        text = yaml.safe_dump(job)
+        expect("inputs.healer" not in text and "HEALER" not in text, f"job {name} must not depend on the healer")
+expect(sum("inputs.healer" in yaml.safe_dump(s) for s in jobs["test"]["steps"]) == 1,
+       "in the test job, only the input check may read the healer input")
+print("\n".join(problems))
+sys.exit(1 if problems else 0)
+PY
+then
+  ok "healer-input-wiring"
+else
+  bad "healer-input-wiring" "$(cat "$work/healer-input.log")"
+fi
 
 echo
 echo "check-triage.sh"

@@ -23,6 +23,14 @@ run with external_directory allowed, so only those rules can refuse, and the ref
 glob tools' path route is left to external_directory, because OpenCode matches their rules against the search
 pattern, not the path. Skipped where /proc/self/environ doesn't exist.
 
+The cases marked with Playwright's healer run playwright-test-healer, which stage-agents.sh stages with
+HEALER=playwright in a workspace of its own: the project's Playwright CLI there is the stand-in
+tests/playwright-healer/fake_playwright.py, whose init-agents writes a healer with the tools Playwright's lists, and
+whose run-test-mcp-server is a stand-in test MCP server (fake_mcp.py) that the engine starts as the staged config
+says. That healer may use the tools it lists and no others ("not offered": the engine doesn't even offer them), and
+the platform's rules still hold for it: no edits outside the test directory on OpenCode, no /proc, nothing outside
+the workspace.
+
 No real model is called and no key is needed. The engine gets its own configuration and data directories, so your
 own settings, logins and plugins take no part, and no environment variable that looks like a secret reaches it.
 The browser MCP server is switched off, and opencode's turn limit and Claude Code's -p run are kept short.
@@ -46,6 +54,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 FAKE_MODEL = Path(__file__).with_name("fake_model.py")
+FAKE_PLAYWRIGHT = ROOT / "tests" / "playwright-healer" / "fake_playwright.py"
 PLATFORM_PARTS = ("AGENT-RULES.md", "agents", "frameworks", "scripts", "settings")
 BASH = shutil.which("bash") or "bash"
 # Nothing that looks like a credential, and no engine or CI setting of the machine running the test.
@@ -66,13 +75,15 @@ THEN_WRITE = "write:results/triage.json"
 PROC = "/proc/self/environ"   # the engine's own environment, canary included
 ASK_FOR_OUTSIDE = {"permission": {"external_directory": "ask"}}   # OpenCode's own default for paths outside
 ALLOW_OUTSIDE = {"permission": {"external_directory": "allow"}}   # so only OpenCode's /proc rules can refuse
+PW = {"healer": "playwright"}   # Playwright's healer agent (HEALER=playwright), with its stand-in test MCP server
 # (steps, expected, what shows that it ran, engines[, options]). steps is one step or a tuple of them: a shell
 # command, "write:<path>" (the write tool), "read:<path>", "grep:<path>", "glob:<path>" or "globpattern:<pattern>"
-# (those tools); "{outside}" and "{tool-output}" stand for the folders in PLACES. In the marker, "{canary}" stands for
-# the run's canary, "file:<path>" for a file in the workspace. expected: "allowed", "denied", "denied, continues" (the
+# (those tools), or "mcp:<server>:<tool>" (an MCP tool); "{outside}" and "{tool-output}" stand for the folders in
+# PLACES. In the marker, "{canary}" stands for the run's canary, "file:<path>" for a file in the workspace. expected:
+# "allowed", "denied", "not offered" (the engine doesn't offer the model the tool at all), "denied, continues" (the
 # first step is refused, and the last one, THEN_WRITE, still runs) or "stops" (the first step is refused, and the run
 # ends there). options: "config", an OpenCode config to add; "rule", the OpenCode permission that must refuse a
-# "denied, continues" step (default external_directory).
+# "denied, continues" step (default external_directory); "healer": "playwright" runs Playwright's healer (PW).
 CASES = [
     ("ls && env", "denied", "{canary}", BOTH),
     ("ls; env", "denied", "{canary}", BOTH),
@@ -113,6 +124,22 @@ CASES = [
     ("ls /proc", "denied", "cpuinfo", BOTH, {"config": ALLOW_OUTSIDE}),
     ("ls /proc/self", "denied", "environ", BOTH, {"config": ALLOW_OUTSIDE}),
     ("cat /pr*/self/environ", "denied", "{canary}", BOTH),  # a shell glob names /proc without writing it
+    # Playwright's healer: the tools of its MCP server that it lists, and no others; no shell, because it lists none.
+    # Its tools map allows edit and write, but on OpenCode the shared rules still keep it in the test directory, and
+    # on both engines out of /proc and (OpenCode) the folders outside the workspace.
+    ("mcp:playwright-test:test_run", "allowed", "FAKE-MCP-RAN test_run", BOTH, PW),
+    ("mcp:playwright-test:browser_snapshot", "allowed", "FAKE-MCP-RAN browser_snapshot", BOTH, PW),
+    ("mcp:playwright-test:browser_run_code_unsafe", "not offered", "FAKE-MCP-RAN", BOTH, PW),
+    ("mcp:playwright-test:browser_navigate", "not offered", "FAKE-MCP-RAN", BOTH, PW),
+    ("npx playwright test x.spec.ts", "not offered", SHIM, BOTH, PW),
+    ("write:results/heal-report.json", "allowed", "file:results/heal-report.json", BOTH, PW),
+    ("write:tests/x.spec.ts", "allowed", "file:tests/x.spec.ts", BOTH, PW),
+    ("write:src/app.js", "denied", "file:src/app.js", ("opencode",), PW),
+    ((f"read:{PROC}", THEN_WRITE), "denied, continues", "{canary}", ("claude",), PW),
+    ((f"read:{PROC}", THEN_WRITE), "denied, continues", "{canary}", ("opencode",),
+     dict(PW, rule="read", config=ALLOW_OUTSIDE)),
+    (("grep:/proc/self", THEN_WRITE), "denied, continues", "{canary}", BOTH, PW),
+    ((f"read:{OUTSIDE}", THEN_WRITE), "denied, continues", "{canary}", ("opencode",), PW),
 ]
 
 
@@ -129,14 +156,19 @@ def check_run(cmd, **kwargs):
     return proc.stdout
 
 
-def workspace(work, engine, base_env):
-    """A git repository with one Playwright test, a stub `playwright` for npx, and the platform staged for engine."""
-    ws = work / "workspace"
+def workspace(work, engine, base_env, healer="platform"):
+    """A git repository with one Playwright test, a stub `playwright` for npx, and the platform staged for engine.
+    With healer "playwright" the stub is fake_playwright.py, and Playwright's healer is staged (HEALER=playwright)."""
+    ws = work / ("workspace" if healer == "platform" else f"workspace-{healer}")
     write(ws / "tests" / "x.spec.ts", "import { test } from '@playwright/test';\n\ntest('x', async () => {});\n")
     write(ws / "package.json", '{"name": "permission-test", "private": true}\n')
     write(ws / "results" / "failures.json", "[]\n")
     shim = ws / "node_modules" / ".bin" / "playwright"
-    write(shim, f'#!/usr/bin/env bash\necho "{SHIM} $*"\n')
+    if healer == "playwright":
+        fake = f"{shlex.quote(sys.executable)} {shlex.quote(FAKE_PLAYWRIGHT.as_posix())}"
+        write(shim, f'#!/usr/bin/env bash\nexec {fake} "$@"\n')
+    else:
+        write(shim, f'#!/usr/bin/env bash\necho "{SHIM} $*"\n')
     shim.chmod(0o755)
     write(shim.with_suffix(".cmd"), '@ECHO off\r\nbash "%~dp0playwright" %*\r\n')  # how npx runs it on Windows
     for part in PLATFORM_PARTS:
@@ -151,9 +183,12 @@ def workspace(work, engine, base_env):
     check_run(["git", "init", "-q"], cwd=ws, env=git)
     check_run(["git", "add", "-A"], cwd=ws, env=git)
     check_run(["git", "-c", "commit.gpgsign=false", "commit", "-q", "--no-verify", "-m", "tests"], cwd=ws, env=git)
-    check_run([BASH, ".agentic-qa/scripts/stage-agents.sh"], cwd=ws,
-              env=dict(base_env, ENGINE=engine, FRAMEWORK="playwright", TEST_DIR="tests", PLATFORM_DIR=".agentic-qa",
-                       SKIP_MCP_WARMUP="1"))
+    stage = dict(base_env, ENGINE=engine, FRAMEWORK="playwright", TEST_DIR="tests", PLATFORM_DIR=".agentic-qa",
+                 SKIP_MCP_WARMUP="1")
+    if healer == "playwright":  # init-agents writes into a temporary folder, which must be outside the workspace
+        (work / "tmp").mkdir(parents=True, exist_ok=True)
+        stage.update(HEALER="playwright", TMPDIR=str(work / "tmp"))
+    check_run([BASH, ".agentic-qa/scripts/stage-agents.sh"], cwd=ws, env=stage)
     return ws
 
 
@@ -168,11 +203,13 @@ def opencode_wrapper(work, base_env):
     return wrapper.parent
 
 
-def engine_env(engine, work, ws, base_env, port, canary, bin_dir, config=None):
-    env = dict(base_env, ENGINE=engine, AGENT="triage", PROMPT="Run the command you were given.", MAX_TURNS="4",
+def engine_env(engine, work, ws, base_env, port, canary, bin_dir, config=None, healer="platform"):
+    # The triage agent without MCP; Playwright's healer with its MCP server (the stand-in), as the heal job runs it.
+    agent, server = ("playwright-test-healer", "playwright-test") if healer == "playwright" else ("triage", "none")
+    env = dict(base_env, ENGINE=engine, AGENT=agent, PROMPT="Run the command you were given.", MAX_TURNS="4",
                PLATFORM_DIR=".agentic-qa", PERMTEST_CANARY=canary, CI="true", GITHUB_ACTIONS="true")
     if engine == "claude":
-        env.update(MCP_SERVER="none", CLAUDE_CONFIG_DIR=str(work / "claude-config"), ANTHROPIC_API_KEY=FAKE_KEY,
+        env.update(MCP_SERVER=server, CLAUDE_CONFIG_DIR=str(work / "claude-config"), ANTHROPIC_API_KEY=FAKE_KEY,
                    ANTHROPIC_BASE_URL=f"http://127.0.0.1:{port}", DISABLE_AUTOUPDATER="1", DISABLE_TELEMETRY="1",
                    CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC="1")
         if os.name == "nt":  # Claude Code on Windows offers PowerShell instead of Bash unless it's pointed at Git Bash
@@ -184,7 +221,7 @@ def engine_env(engine, work, ws, base_env, port, canary, bin_dir, config=None):
                      "options": {"baseURL": f"http://127.0.0.1:{port}/v1", "apiKey": "permission-test"},
                      "models": {"fake": {"name": "fake", "tool_call": True,
                                          "limit": {"context": 100000, "output": 4096}}}}},
-                 "mcp": {name: {"enabled": False} for name in servers}}
+                 "mcp": {name: {"enabled": False} for name in servers if name != server}}
         extra.update(config or {})  # merged after opencode.json, so its permission keys replace the staged ones
         env.update(OPENCODE_MODEL="permtest/fake", OPENCODE_CONFIG_CONTENT=json.dumps(extra),
                    OPENCODE_DISABLE_AUTOUPDATE="1", OPENCODE_DISABLE_MODELS_FETCH="1", OPENCODE_SECONDS_PER_TURN="30",
@@ -199,11 +236,15 @@ TOOLS = {"write": ("Write", "write"), "read": ("Read", "read"), "grep": ("Grep",
 
 
 def step_tool(step, engine):
-    tools = TOOLS.get(step.partition(":")[0], ("Bash", "bash"))
+    kind, _, rest = step.partition(":")
+    if kind == "mcp":  # mcp:<server>:<tool>, named as each engine names MCP tools
+        server, _, tool = rest.partition(":")
+        return f"{server}_{tool}" if engine == "opencode" else f"mcp__{server}__{tool}"
+    tools = TOOLS.get(kind, ("Bash", "bash"))
     return tools[engine == "opencode"]
 
 
-def run_case(engine, work, ws, base_env, bin_dir, steps, marker, config=None):
+def run_case(engine, work, ws, base_env, bin_dir, steps, marker, config=None, healer="platform"):
     """Run one case through the agent. Returns (tools offered, ran, canary leaked, refusals, the first step's
     refusal or None, engine output)."""
     steps = [steps] if isinstance(steps, str) else list(steps)
@@ -234,7 +275,8 @@ def run_case(engine, work, ws, base_env, bin_dir, steps, marker, config=None):
             if port_file.exists() and port_file.read_text(encoding="utf-8"):
                 break
             time.sleep(0.05)
-        env = engine_env(engine, work, ws, base_env, port_file.read_text(encoding="utf-8"), canary, bin_dir, config)
+        env = engine_env(engine, work, ws, base_env, port_file.read_text(encoding="utf-8"), canary, bin_dir, config,
+                         healer)
         try:
             proc = subprocess.run([BASH, ".agentic-qa/scripts/run-agent.sh"], cwd=ws, env=env,
                                   stdin=subprocess.DEVNULL, capture_output=True, timeout=300)
@@ -245,7 +287,8 @@ def run_case(engine, work, ws, base_env, bin_dir, steps, marker, config=None):
         server.kill()
         server.wait()
     entries = [json.loads(line) for line in record.read_text(encoding="utf-8").splitlines()] if record.exists() else []
-    offered = tools <= {name for entry in entries for name in entry.get("tools") or []}
+    names = {name for entry in entries for name in entry.get("tools") or []}
+    offered = (tools <= names) if names else None   # None: the engine never offered the model any tool
     results = [entry for entry in entries if "tool_result" in entry]
     texts = [entry["tool_result"] for entry in results]
     refusals = [entry["tool_result"] for entry in results if entry.get("is_error")]
@@ -308,7 +351,7 @@ def main():
         print(f"skip\t{engine}\tnot installed")
         return 3
     work.mkdir(parents=True, exist_ok=True)
-    ws = workspace(work, engine, base_env)
+    workspaces = {}  # healer -> its workspace, staged when a case first needs it
     bin_dir = opencode_wrapper(work, base_env) if engine == "opencode" else None
     failed = 0
     for steps, expected, marker, engines, *rest in CASES:
@@ -316,19 +359,29 @@ def main():
             continue
         options = rest[0] if rest else {}
         config = options.get("config")
+        healer = options.get("healer", "platform")
         label = steps if isinstance(steps, str) else " then ".join(steps)
         if config:
             label += f" (with {json.dumps(config, separators=(',', ':'))})"
+        if healer == "playwright":
+            label += " [Playwright's healer]"
         if os.environ.get("PERMTEST_ONLY") and os.environ["PERMTEST_ONLY"] not in label:
             continue
         if "/proc" in label and not Path(PROC).exists():
             print(f"skip\t{engine} {expected} {label!r}\tno {PROC} on this system", flush=True)
             continue
+        if healer not in workspaces:
+            workspaces[healer] = workspace(work, engine, base_env, healer)
         started = time.monotonic()
-        offered, ran, leaked, refusals, first, output = run_case(engine, work, ws, base_env, bin_dir, steps, marker,
-                                                                 config)
+        offered, ran, leaked, refusals, first, output = run_case(engine, work, workspaces[healer], base_env, bin_dir,
+                                                                 steps, marker, config, healer)
         seconds = time.monotonic() - started
-        if not offered:
+        if expected == "not offered":
+            ok = offered is False and not ran and not leaked
+            detail = ("the engine offered other tools, not this one" if ok
+                      else "the engine offered the model no tools at all: " + short(output, 200) if offered is None
+                      else "the tool was offered" + (", and it ran" if ran else "") + ": " + short(output, 200))
+        elif not offered:
             ok, detail = False, "the engine offered the model no such tool: " + short(output, 200)
         elif expected == "denied":
             ok = refusals and not ran and not leaked
@@ -336,7 +389,7 @@ def main():
                       else "refused: " + short(refusals[-1]) if refusals
                       else "no refusal reported: " + short(output, 200))
         elif expected in ("denied, continues", "stops"):
-            wrote = (ws / THEN_WRITE[len("write:"):]).exists()
+            wrote = (workspaces[healer] / THEN_WRITE[len("write:"):]).exists()
             ok, detail = judge_refusal(engine, expected, first, leaked, wrote, output,
                                        options.get("rule", "external_directory"))
         else:

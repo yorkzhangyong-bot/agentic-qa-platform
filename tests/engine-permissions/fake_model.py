@@ -14,6 +14,8 @@ STEPS is one step, or a JSON array of steps. A step is a shell command, or:
   grep:<absolute path>   the grep tool, searching that file or folder for "canary"
   glob:<absolute path>   the glob tool, looking for "*environ*" under that folder
   globpattern:<pattern>  the glob tool with that pattern alone, no folder
+  mcp:<server>:<tool>    that MCP server's tool, without arguments (mcp__<server>__<tool> on Claude Code,
+                         <server>_<tool> on OpenCode)
 
 Usage: python3 fake_model.py STEPS RECORD PORT_FILE
 The server picks a free port on 127.0.0.1, writes it to PORT_FILE and serves until it is killed.
@@ -40,6 +42,9 @@ def calls(step):
         return ("Glob", {"pattern": "*environ*", "path": path}), ("glob", {"pattern": "*environ*", "path": path})
     if kind == "globpattern" and path:
         return ("Glob", {"pattern": path}), ("glob", {"pattern": path})
+    if kind == "mcp" and path:
+        server, _, tool = path.partition(":")
+        return (f"mcp__{server}__{tool}", {}), (f"{server}_{tool}", {})
     return (("Bash", {"command": step, "description": "Run the command under test"}),
             ("bash", {"command": step, "description": "Run the command under test"}))
 
