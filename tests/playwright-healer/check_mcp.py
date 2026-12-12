@@ -9,27 +9,68 @@ and talks MCP to it over stdio, as a minimal client:
   - test_debug on "logs in" must pause on its error, with a page snapshot that shows the "Log in" button;
   - browser_snapshot must show that button on the paused page.
 
+The server runs in a process group of its own: npx, Playwright's test server and the test workers it starts
+(Chromium gets groups of its own, and a worker closes it as it shuts down). At the end, after an error, a SIGINT or a
+SIGTERM too, the whole group gets SIGTERM, and SIGKILL if it is still there STOP_TIMEOUT seconds later, and the
+script returns only once no process of the group is left. Stopping npx alone left a test worker running, still
+writing test-results/ into the repository while run.sh deleted it ("Directory not empty"). POSIX only.
+
 Usage: python3 check_mcp.py REPO TOOLS_FILE
 Exit code 0 when every check passes, 1 otherwise; prints each call's result (shortened).
 """
 
 import json
+import os
 import queue
 import re
+import signal
 import subprocess
 import sys
 import threading
+import time
 from pathlib import Path
 
 TIMEOUT = 180  # seconds per request: test_run and test_debug launch a browser
+STOP_TIMEOUT = 30  # seconds the server's process group gets to end, after SIGTERM and again after SIGKILL
+
+
+def group_ended(proc, seconds):
+    """Waits up to `seconds` until no process of the server's group is left; True once none is."""
+    deadline = time.monotonic() + seconds
+    while True:
+        proc.poll()  # reaps npx once it has ended: until then it stays in the group as a zombie
+        try:
+            os.killpg(proc.pid, 0)
+        except ProcessLookupError:
+            return True
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(0.1)
+
+
+def stop(proc):
+    """Ends the server's whole process group and waits until it is gone. Returns a problem, or None."""
+    started = time.monotonic()
+    for sig in (signal.SIGTERM, signal.SIGKILL):
+        try:
+            os.killpg(proc.pid, sig)
+        except ProcessLookupError:
+            pass  # no process of the group is left
+        if group_ended(proc, STOP_TIMEOUT):
+            print(f"check_mcp: the server's process group has ended ({signal.Signals(sig).name}, "
+                  f"{time.monotonic() - started:.1f} s)")
+            return None
+    return f"processes of the server's group {proc.pid} were still running {STOP_TIMEOUT} s after SIGKILL"
 
 
 def main(repo, tools_file):
     server = json.loads((repo / ".mcp.json").read_text(encoding="utf-8"))["mcpServers"]["playwright-test"]
     wanted = json.loads(Path(tools_file).read_text(encoding="utf-8"))
     print(f"check_mcp: starting {' '.join([server['command'], *server.get('args', [])])} in {repo}")
+    # A SIGTERM ends the script through the finally below too, so the server's group never outlives it.
+    signal.signal(signal.SIGTERM, lambda signum, frame: sys.exit(128 + signum))
     proc = subprocess.Popen([server["command"], *server.get("args", [])], cwd=repo, stdin=subprocess.PIPE,
-                            stdout=subprocess.PIPE, text=True, encoding="utf-8", bufsize=1)
+                            stdout=subprocess.PIPE, text=True, encoding="utf-8", bufsize=1, start_new_session=True)
     lines = queue.Queue()
     threading.Thread(target=lambda: [lines.put(line) for line in proc.stdout], daemon=True).start()
     ids = iter(range(1, 1000))
@@ -82,11 +123,9 @@ def main(repo, tools_file):
     except (RuntimeError, queue.Empty, ValueError, KeyError) as exc:
         problems.append(f"the MCP session failed: {exc!r}")
     finally:
-        proc.terminate()
-        try:
-            proc.wait(timeout=30)
-        except subprocess.TimeoutExpired:
-            proc.kill()
+        problem = stop(proc)
+        if problem:
+            problems.append(problem)
     for problem in problems:
         print(f"FAIL: {problem}")
     return 1 if problems else 0
