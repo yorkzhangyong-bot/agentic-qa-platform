@@ -39,6 +39,12 @@ conflicts with them. If a task can only be done by breaking a rule, stop and rep
    - Avoid generated CSS classes, `nth-child` chains, absolute XPath and positional indexes.
    - A changed locator must still point to the same element. After healing, `scripts/locator-check.sh` compares
      the element's role and accessible name before and after, and a difference makes the pull request a draft.
+   - **Update every copy of a renamed locator.** When a locator must change because the app renamed something,
+     update every copy of that locator in the test code (all page objects, components, fixtures and specs), not
+     only the one in the failing test, so no stale copies stay behind. Search the test directory for the old name,
+     text, test ID or selector to find them; a locator for another element that shares the old text is not a
+     copy. Still change locators only, never assertions: in a copy inside an assertion, only the locator changes,
+     and every expected value stays as it is, even one that still reads the old name.
 4. **Keep tests independent.** Each test:
    - creates the state it needs through the UI, an API or fixtures;
    - never relies on another test or on execution order;
