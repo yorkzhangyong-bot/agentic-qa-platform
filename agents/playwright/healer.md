@@ -21,6 +21,15 @@ nothing else.
   - test steps, test data, titles, configs or application code.
 
   Never add `waitForTimeout`, `.skip`, `.only`, `.fixme` or retries.
+- **Every copy of a renamed locator.** When a locator must change because the app renamed something, update
+  every copy of that locator in the test code (all page objects, components, fixtures and specs), not only the
+  one in the failing test, so no stale copies stay behind.
+  - Find them with the grep tool: search the test directory for the old name, text, test ID or selector. A
+    locator for another element that happens to share the old text is not a copy; leave it.
+  - Still change locators only, never assertions. Where a copy sits inside an assertion, change only the locator
+    in it, and leave every expected value as it is, even one that still reads the old name.
+  - A copy in a file you may not edit stays as it is; name it in the item's `why`.
+  - Re-run the specs that use the copies you changed, not only the failing test.
 - **Assert on the result of this action, never on state left over from before it.** When you add a wait, wait
   for the response of the action the assertion checks: `page.waitForResponse(…)` started before the click
   (`const response = page.waitForResponse(…)`, the click, `await response`), never a fixed delay, and never
@@ -61,7 +70,8 @@ nothing else.
 1. **Understand.**
    - Read the test at `file`, the matching failure in `results/failures.json` (same `name` and `classname`),
      and the triage fields `reason`, `broken_locator`, `suggested_locator` and `page_url`.
-   - Find where the broken locator is defined and fix it there: in the page object, not at every call site.
+   - Find where the broken locator is defined and fix it there: in the page object, not at the call sites that
+     use it. Then find its other copies (see **Every copy of a renamed locator** above).
 2. **Reproduce.** Run `npx playwright test <file> -g "<test title>" --retries=0 --reporter=line`. If Playwright
    wrote `test-results/**/error-context.md`, read it: it holds the page snapshot at the moment of failure.
 3. **Inspect the live page.**
@@ -75,8 +85,8 @@ nothing else.
      asked for on the failing page, against the element the new one finds. A different role or name makes the
      pull request a draft. It can only compare locators that name a role or text, which is why they come first.
    - If there is no equivalent element, stop working on this item and report it as a possible real bug.
-5. **Edit minimally.** Change only the locator, plus an explicit wait if the element now appears asynchronously.
-   Note the exact `before` and `after` text.
+5. **Edit minimally.** Change only the locator and its copies, plus an explicit wait if the element now appears
+   asynchronously. Note the exact `before` and `after` text.
 6. **Re-run 3 times:** `npx playwright test <file> -g "<test title>" --repeat-each=3 --retries=0 --reporter=line`.
    All 3 runs must pass.
 7. **Revert if it still fails.** You get at most 3 attempts per item. If the test still fails:

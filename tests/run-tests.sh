@@ -86,6 +86,11 @@
 #                    that tests assert the documented actual behaviour of a spec's known-behaviour section, not the
 #                    ideal; the planners also the plan's "Known behaviour from the spec" table. Each check must notice
 #                    a prompt the rule was removed from.
+#   locator-copies rule  AGENT-RULES.md and the healer prompts of every framework must hold the rule that, when a
+#                    locator must change because the app renamed something, the healer updates every copy of that
+#                    locator in the test code (all page objects, components, fixtures and specs), not only the one
+#                    in the failing test, and still changes locators only, never assertions. The check must notice
+#                    the rule's sentence missing from each of those files.
 #   app-server.sh    Stub apps (tests/app-server/app.py) on a free port: start waits until the URL answers (a 401
 #                    counts, a 404 doesn't), leaves the app running, and fails at once when the command exits, after
 #                    the timeout when the app never answers (stopping it again), when something already answers at
@@ -2069,6 +2074,51 @@ elif grep -qxF -- "agents/selenium/planner.md: missing '$known_sentence'" <<< "$
 else
   bad "known-behaviour-check-notices-a-missing-rule" "$output"
 fi
+
+echo
+echo "locator-copies rule (AGENT-RULES.md and the healer prompts)"
+# When the app renamed something, the healer updates every copy of the locator in the test code, not only the one
+# in the failing test, and still changes locators only, never assertions. AGENT-RULES.md and every healer prompt
+# must hold the rule: its sentence, the line between a copy and a locator for another element, and the assertions
+# that stay as they are. The check must notice the rule missing from any of those files.
+copies_sentence='When a locator must change because the app renamed something, update every copy of that locator in the test code (all page objects, components, fixtures and specs), not only the one in the failing test, so no stale copies stay behind.'
+copies_files=(AGENT-RULES.md agents/{playwright,cypress,selenium}/healer.md)
+copies_check() {  # copies_check <root>: lists what is missing from each file; exit 1 if anything is
+  local base="$1" problems="" file piece
+  for file in "${copies_files[@]}"; do
+    for piece in "$copies_sentence" "is not a copy" "Still change locators only, never assertions" \
+                 "even one that still reads the old name"; do
+      has_text "$base/$file" "$piece" || problems+="$file: missing '$piece'"$'\n'
+    done
+  done
+  printf '%s' "$problems"
+  [ -z "$problems" ]
+}
+if output="$(copies_check "$root")"; then
+  ok "locator-copies-rule-in-every-prompt"
+else
+  bad "locator-copies-rule-in-every-prompt" "$output"
+fi
+# Each file in turn loses the rule's sentence, wherever its line breaks fall; the check must name that file alone.
+for removed in "${copies_files[@]}"; do
+  copies_copy="$work/copies-copy/${removed//\//-}"
+  for file in "${copies_files[@]}"; do
+    mkdir -p "$copies_copy/$(dirname "$file")"
+    cp "$root/$file" "$copies_copy/$file"
+  done
+  copies_text="$(tr -s '[:space:]' ' ' < "$root/$removed")"
+  copies_cut="${copies_text//"$copies_sentence"/}"
+  printf '%s\n' "$copies_cut" > "$copies_copy/$removed"
+  if [ "$copies_cut" = "$copies_text" ]; then
+    bad "locator-copies-check-notices-a-missing-rule ($removed)" "the sentence isn't in $removed, so nothing was removed"
+  elif output="$(copies_check "$copies_copy")"; then
+    bad "locator-copies-check-notices-a-missing-rule ($removed)" "passed although the sentence was removed from $removed"
+  elif [ "$output" = "$removed: missing '$copies_sentence'" ]; then   # $(...) drops the final newline
+    ok "locator-copies-check-notices-a-missing-rule ($removed)"
+  else
+    bad "locator-copies-check-notices-a-missing-rule ($removed)" "$output"
+  fi
+done
 
 echo
 echo "evals/triage/run-eval.py"
