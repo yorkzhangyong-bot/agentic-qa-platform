@@ -104,5 +104,7 @@ changes="$(git -C "$repo" status --porcelain --untracked-files=all)"
 [ -z "$changes" ] || fail "files reached the repository: $changes"
 
 echo "== Playwright's test MCP server, as staged, runs the healer's loop"
+# check_mcp.py returns only once every process the server started has ended, so that none of them still writes into
+# the repository while the EXIT trap deletes it.
 python3 "$here/check_mcp.py" "$repo" "$work/healer-tools.json" || fail "Playwright's test MCP server check failed"
 echo "playwright healer: ok"
