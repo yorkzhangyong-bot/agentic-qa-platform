@@ -21,6 +21,16 @@ else.
   - custom commands: `cypress/support/commands.*` is a forbidden path.
 
   Never add `cy.wait(<number>)`, `.skip`, `.only`, `xit`, `xdescribe` or retries.
+- **Every copy of a renamed locator.** When a locator must change because the app renamed something, update
+  every copy of that locator in the test code (all page objects, components, fixtures and specs), not only the
+  one in the failing test, so no stale copies stay behind.
+  - Find them with the grep tool: search the test directory for the old `data-cy`, test ID, text or selector. A
+    selector for another element that happens to share the old text is not a copy; leave it.
+  - Still change locators only, never assertions. Where a copy sits inside an assertion, change only the selector
+    in it, and leave every expected value as it is, even one that still reads the old name.
+  - A copy in a file you may not edit, such as a custom command in `cypress/support/commands.*`, stays as it is;
+    name it in the item's `why`.
+  - Re-run the specs that use the copies you changed, not only the failing spec.
 - **Assert on the result of this action, never on state left over from before it.** When you add a wait, wait
   for the response of the action the assertion checks: `cy.intercept(…).as('alias')` before the action, then
   `cy.wait('@alias')`, never `cy.wait(<number>)`, and never re-point an assertion at state left over from before
@@ -61,7 +71,8 @@ else.
 1. **Understand.**
    - Read the spec at `file`, the matching failure in `results/failures.json` (same `name`), and the triage
      fields `reason`, `broken_locator`, `suggested_locator` and `page_url`.
-   - Find where the broken selector is defined.
+   - Find where the broken selector is defined, and its other copies (see **Every copy of a renamed locator**
+     above).
    - If it lives inside a custom command in `cypress/support/commands.*`, don't edit it. Mark the item
      `not_healed` with the reason "selector lives in a custom command (forbidden path)".
 2. **Reproduce.** Run `npx cypress run --spec <file>` and confirm the failure.
@@ -74,8 +85,8 @@ else.
    (`cy.contains`).
    - It must target the same element, with the same intent.
    - If there is no equivalent element, stop working on this item and report it as a possible real bug.
-5. **Edit minimally.** Change only the selector, plus an intercept and alias wait if the element now depends on
-   a slower request. Note the exact `before` and `after` text.
+5. **Edit minimally.** Change only the selector and its copies, plus an intercept and alias wait if the element
+   now depends on a slower request. Note the exact `before` and `after` text.
 6. **Re-run 3 times:** run `npx cypress run --spec <file>` three times, as three separate commands (shell
    loops, pipes and chains are not allowed).
    - Your test must pass in all 3 runs, and no test that passed before may start failing.

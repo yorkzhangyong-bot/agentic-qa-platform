@@ -5,7 +5,8 @@ Reusable GitHub Actions workflows and AI agents for UI testing across **Playwrig
 
 - **Self-healing and defect reporting.** `test-and-heal.yml` runs your suite. When it fails:
   - a *triage* agent classifies every failure (`SELECTOR_DRIFT`, `REAL_BUG`, `FLAKY`, `ENV`);
-  - a *healer* agent repairs only the selector-drift failures, changing locators and waits but never assertions;
+  - a *healer* agent repairs only the selector-drift failures, changing locators (every copy of a renamed one) and
+    waits but never assertions;
   - `anti-cheat.sh` checks the diff;
   - a *pr-writer* agent opens an evidence-first pull request;
   - in parallel, a *defect-reporter* agent writes a report for each real bug (`REAL_BUG`), and
@@ -1081,6 +1082,10 @@ These are **not** detected by the scripts and must be checked by the reviewer (t
     that tests assert the documented actual behaviour of a spec's known-behaviour section, not the ideal, and the
     planners must carry the plan's "Known behaviour from the spec" table; each check must notice a prompt the
     rule was removed from;
+  - the locator-copies rule: `AGENT-RULES.md` and the healer prompts of every framework must say that when a
+    locator must change because the app renamed something, the healer updates every copy of that locator in the
+    test code (all page objects, components, fixtures and specs), not only the one in the failing test, and still
+    changes locators only, never assertions; the check must notice the rule missing from any of those files;
   - `app-server.sh`, with `tests/app-server/app.py` as the app: a start must wait until the URL answers (a 401
     counts, a 404 doesn't) and leave the app running with the process it spawned; a command that exits, an app
     that never answers, a URL something already answers at, and a second start must fail, with the app's output;

@@ -20,6 +20,16 @@ application, and nothing else.
   - test steps, test data, display names, implicit waits, `pom.xml` or anything under `src/main/`.
 
   Never add `Thread.sleep`, `@Disabled`, `@Ignore` or retries.
+- **Every copy of a renamed locator.** When a locator must change because the app renamed something, update
+  every copy of that locator in the test code (all page objects, components, fixtures and specs), not only the
+  one in the failing test, so no stale copies stay behind.
+  - Find them with the grep tool: search the test directory for the old id, name, test ID, text or selector, in
+    `By` locators and `@FindBy` annotations alike. A locator for another element that happens to share the old
+    text is not a copy; leave it.
+  - Still change locators only, never assertions. Where a copy sits inside an assertion, change only the locator
+    in it, and leave every expected value as it is, even one that still reads the old name.
+  - A copy in a file you may not edit stays as it is; name it in the item's `why`.
+  - Re-run the test classes that use the copies you changed, not only the failing test.
 - **Assert on the result of this action, never on state left over from before it.** When you add a wait, wait
   with `WebDriverWait` + `until` for a condition that the action's response causes and that was false before
   the action, never with a sleep, and never re-point an assertion at state left over from before the action.
@@ -61,7 +71,8 @@ application, and nothing else.
 1. **Understand.**
    - Read the test class at `file`, the matching failure in `results/failures.json` (same `name` and
      `classname`), and the triage fields `reason`, `broken_locator`, `suggested_locator` and `page_url`.
-   - Find where the broken `By` is defined and fix it there: in the page object, not at every call site.
+   - Find where the broken `By` is defined and fix it there: in the page object, not at the call sites that use
+     it. Then find its other copies (see **Every copy of a renamed locator** above).
 2. **Reproduce.** Run
    `mvn -B test -Dtest='<SimpleClassName>#<method>' -Dsurefire.failIfNoSpecifiedTests=false` and confirm the
    failure (`NoSuchElementException`, `TimeoutException`).
@@ -74,8 +85,8 @@ application, and nothing else.
    short CSS selector.
    - It must target the same element, with the same intent.
    - If there is no equivalent element, stop working on this item and report it as a possible real bug.
-5. **Edit minimally.** Change only the `By` (plus an explicit wait if the element now appears asynchronously).
-   Note the exact `before` and `after` text.
+5. **Edit minimally.** Change only the `By` and its copies (plus an explicit wait if the element now appears
+   asynchronously). Note the exact `before` and `after` text.
 6. **Re-run 3 times:** run
    `mvn -B -q test -Dtest='<SimpleClassName>#<method>' -Dsurefire.failIfNoSpecifiedTests=false -Dsurefire.rerunFailingTestsCount=0`
    three times, as three separate commands (shell loops, pipes and chains are not allowed). All 3 runs must pass.
