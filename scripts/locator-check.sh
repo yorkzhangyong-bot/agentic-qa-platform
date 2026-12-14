@@ -6,12 +6,14 @@
 #           page no longer has it, what the old locator itself names (getByRole with a name). Unknown for a test ID,
 #           CSS or XPath, which a page snapshot can't show, and for a locator built from variables.
 #   after   the element the new locator resolved to in the heal job's verification run, as recorded by the probe
-#           (scripts/locator-probe/<framework>.cjs).
+#           (scripts/locator-probe/<framework>.cjs), where a test used it or a locator built on it. A new locator
+#           that matched several elements at once, as in a test that counts them, is ambiguous: the check can't tell
+#           which one a test means.
 #
 # The role must match exactly; the accessible name after normalising whitespace and case. For an element without an
 # accessible name, such as a paragraph, its text stands in for the name. LOCATOR_RENAMES accepts listed name changes;
-# each use is logged. Only a mismatch makes the pull request a draft: an unknown side is shown for a reviewer to
-# confirm. Playwright only so far: another framework needs an adapter below, and a probe.
+# each use is logged. Only a mismatch makes the pull request a draft: an ambiguous or unknown side is shown for a
+# reviewer to confirm. Playwright only so far: another framework needs an adapter below, and a probe.
 #
 # Usage:  locator-check.sh targets   before the verification run: list the changed locators for the probe
 #         locator-check.sh report    after it: compare, write the "Locator check" section
@@ -31,7 +33,8 @@
 # Writes (report): results/locator-check.json and results/locator-check.md, the section in PR_BODY and in
 # $GITHUB_STEP_SUMMARY. Outputs ($GITHUB_OUTPUT, also printed):
 #   targets  supported=true|false, count=<changed locators>, probe=<absolute path of the probe, or empty>
-#   report   status=pass|mismatch|unknown|none|unsupported, draft=true|false, mismatches=<n>, unknown=<n>
+#   report   status=pass|mismatch|ambiguous|unknown|none|unsupported, draft=true|false, mismatches=<n>, unknown=<n>,
+#            ambiguous=<n>
 # Exit code: 0, also when locators differ; 2 for a usage error.
 set -euo pipefail
 
@@ -664,23 +667,35 @@ def before(goal, snapshots):
 
 
 def after(chain, records):
-    """(elements or None, reason): what the new locator resolved to in the verification run."""
+    """(elements or None, ambiguous or None, reason): what the new locator resolved to in the verification run. The
+    elements are those it resolved to one at a time; ambiguous, {"count", "elements"}, is the most it matched at once
+    (the elements are the first few the probe listed)."""
     tail = canonical(chain)
     if tail is None:
-        return None, "The new locator is built from variables or options the check can't follow."
-    found, errors = set(), []
+        return None, None, "The new locator is built from variables or options the check can't follow."
+    found, crowd, empty, errors = set(), None, False, []
     for record in records:
         if record.get("target") != tail:
             continue
+        count = record.get("count")
+        count = count if isinstance(count, int) and not isinstance(count, bool) else None
         if record.get("snapshot"):
             found.add(element(record["snapshot"]))
+        elif count is not None and count > 1:
+            if crowd is None or count > crowd["count"]:
+                listed = [element(s) for s in record.get("snapshots") or [] if isinstance(s, str) and s]
+                crowd = {"count": count, "elements": [{"role": role, "name": name} for role, name in listed]}
+        elif count == 0:
+            empty = True
         elif record.get("error"):
             errors.append(norm(record["error"]))
-    if found:
-        return [{"role": role, "name": name} for role, name in sorted(found)], None
+    if found or crowd:
+        return [{"role": role, "name": name} for role, name in sorted(found)] or None, crowd, None
+    if empty:
+        return None, None, "The new locator matched no element where the verification run used it."
     if errors:
-        return None, f"The verification run couldn't read its element: {errors[0][:160]}"
-    return None, "The verification run didn't act on the new locator."
+        return None, None, f"The verification run couldn't read its element: {errors[0][:160]}"
+    return None, None, "The verification run didn't act on the new locator."
 
 
 def describe(side):
@@ -690,6 +705,12 @@ def describe(side):
     if isinstance(name, Regex):
         return f"{side['role']} {name.source()}"
     return f"{side['role']} {json.dumps(name, ensure_ascii=False)}" if name else f"{side['role']} (no name)"
+
+
+def describe_crowd(crowd):
+    listed = [describe(side) for side in crowd["elements"]]
+    more = " / …" if crowd["count"] > len(listed) else ""
+    return f"{crowd['count']} elements" + (": " + " / ".join(listed) + more if listed else "")
 
 
 def renames():
@@ -813,7 +834,7 @@ def run_targets():
 def run_report():
     if FRAMEWORK not in ADAPTERS:
         say(f"not available for {FRAMEWORK} yet; the pull request is unchanged.")
-        output(status="unsupported", draft="false", mismatches=0, unknown=0)
+        output(status="unsupported", draft="false", mismatches=0, unknown=0, ambiguous=0)
         return
     before_dir = WORK / "before"
     try:
@@ -833,38 +854,54 @@ def run_report():
     except OSError:
         pass
     allowed, used, rows, entries = renames(), [], [], []
-    marks = {"pass": "✅", "mismatch": "❌", "unknown": "❓"}
+    marks = {"pass": "✅", "mismatch": "❌", "ambiguous": "⚠️", "unknown": "❓"}
     for path, line, old, old_text, new, new_text in changed_locators():
         where = f"{path}:{line}"
         old_side, old_reason = (before(target(old), failing_snapshots(path, failures, before_dir)) if old is not None
                                 else (None, "The healer added this locator; there is no old one."))
-        new_sides, new_reason = after(new, records)
-        if old_side and new_sides:
-            results = [compare(old_side, side_, allowed, used, where) for side_ in new_sides]
-            bad = [reason for result, reason in results if result == "mismatch"]
-            result, reason = ("mismatch", bad[0]) if bad else ("pass", results[0][1])
+        new_sides, crowd, new_reason = after(new, records)
+        results = [compare(old_side, side_, allowed, used, where) for side_ in new_sides] \
+            if old_side and new_sides else []
+        bad = [reason for result, reason in results if result == "mismatch"]
+        if bad:
+            result, reason = "mismatch", bad[0]
+        elif crowd:  # a different element would be a mismatch; several at once can't be compared
+            result = "ambiguous"
+            reason = " ".join(part for part in (
+                old_reason, f"The new locator matched {crowd['count']} elements at once where the verification run "
+                            "used it, so the check can't tell which one a test means.") if part)
+        elif results:
+            result, reason = "pass", results[0][1]
         else:
             result = "unknown"
             reason = " ".join(part for part in (old_reason, new_reason) if part)
-        shown = f"{describe(old_side)} → {' / '.join(describe(s) for s in new_sides or [None])}"
+        now = [describe(side_) for side_ in new_sides or []] + ([describe_crowd(crowd)] if crowd else [])
+        shown = f"{describe(old_side)} → {' / '.join(now) or describe(None)}"
         rows.append({"file": path, "line": line, "old": old_text or None, "new": new_text,
                      "before": None if old_side is None else {
                          "role": old_side["role"], "from": old_side["from"],
                          "name": old_side["name"].source() if isinstance(old_side["name"], Regex) else old_side["name"]},
-                     "after": new_sides, "result": result, "reason": reason})
+                     "after": new_sides, "ambiguous": crowd, "result": result, "reason": reason})
         entries.append(f"- {marks[result]} `{where}` {code(old_text) if old_text else '(new)'} → {code(new_text)}: "
                        f"{shown}. {reason}")
         if result == "mismatch":
             print(f"::warning title=Locator check::{where}: {shown.replace('→', '->')}. {reason} The pull request is "
                   "a draft.")
     mismatches = sum(row["result"] == "mismatch" for row in rows)
+    ambiguous = sum(row["result"] == "ambiguous" for row in rows)
     unknown = sum(row["result"] == "unknown" for row in rows)
-    status = "none" if not rows else "mismatch" if mismatches else "unknown" if unknown else "pass"
+    status = ("none" if not rows else "mismatch" if mismatches else "ambiguous" if ambiguous else
+              "unknown" if unknown else "pass")
     if status == "none":
         summary = "✅ The healer changed no locator."
     elif status == "mismatch":
         summary = (f"❌ {mismatches} of {len(rows)} changed locators point to an element with a different role or "
                    "accessible name, so this pull request is a draft until a reviewer has checked them.")
+    elif status == "ambiguous":
+        summary = (f"⚠️ {ambiguous} of {len(rows)} changed locators matched several elements at once in the "
+                   "verification run, so the check can't tell which one a test means"
+                   + (f", and {unknown} couldn't be compared" if unknown else "")
+                   + "; each shows what it points to now, for a reviewer to confirm.")
     elif status == "unknown":
         summary = (f"❓ {unknown} of {len(rows)} changed locators couldn't be compared; each shows the element it "
                    "points to now, for a reviewer to confirm.")
@@ -872,8 +909,8 @@ def run_report():
         summary = "✅ Every changed locator points to an element with the same role and accessible name as before."
     lines = ["## Locator check", "", summary, "", *entries]
     lines += ["", "Before: what the old locator asked for, on the failing run's page snapshot. After: the element the "
-              "new locator resolved to in the verification run. A script compares role and accessible name "
-              "(`scripts/locator-check.sh`)."]
+              "new locator resolved to in the verification run, where a test used it or a locator built on it. A "
+              "script compares role and accessible name (`scripts/locator-check.sh`)."]
     section = "\n".join(lines) + "\n"
     RESULTS.mkdir(exist_ok=True)
     (RESULTS / "locator-check.json").write_text(json.dumps(
@@ -887,7 +924,8 @@ def run_report():
         with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as fh:
             fh.write(section + "\n")
     print(section)
-    output(status=status, draft="true" if status == "mismatch" else "false", mismatches=mismatches, unknown=unknown)
+    output(status=status, draft="true" if status == "mismatch" else "false", mismatches=mismatches, unknown=unknown,
+           ambiguous=ambiguous)
 
 
 run_targets() if MODE == "targets" else run_report()

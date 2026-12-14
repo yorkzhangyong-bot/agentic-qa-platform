@@ -73,7 +73,7 @@ Reusable GitHub Actions workflows and AI agents for UI testing with **Playwright
 - **Self-healing and defect reporting.** `test-and-heal.yml` runs your suite. When it fails:
   - a *triage* agent classifies every failure (`SELECTOR_DRIFT`, `REAL_BUG`, `FLAKY`, `ENV`);
   - a *healer* agent ([pluggable](#the-healer-is-pluggable)) repairs only the selector-drift failures, changing
-    locators (every copy of a renamed one) and waits but never assertions;
+    locators (every copy of a renamed one, role and name first) and waits but never assertions;
   - `anti-cheat.sh` checks the diff;
   - a *pr-writer* agent opens an evidence-first pull request;
   - in parallel, a *defect-reporter* agent writes a report for each real bug (`REAL_BUG`), and
@@ -1036,6 +1036,12 @@ agent. Playwright only so far; for Cypress and Selenium the PR is unchanged.
 - **After:** the element the new locator resolved to in the verification run.
   `scripts/locator-probe/playwright.cjs`, preloaded with `NODE_OPTIONS=--require`, records
   `locator.ariaSnapshot()` the first time a test uses each changed locator. It only reads the page.
+  - A locator built on it counts as a use: a page object's container, or a `const` scope, that the tests only chain
+    `getByRole(...)` on is recorded with its own element.
+  - Actions are probed before they run, assertions after, so a locator that a test expects to match nothing, as
+    `toHaveCount(0)` checks, isn't waited for.
+  - A locator that matches several elements at once, as in a test that counts them, is ambiguous: Playwright's
+    strict mode won't snapshot it as one element, so the probe records how many it matched and the first few.
 - **Compared:**
   - The role must match exactly.
   - The accessible name must match after normalising whitespace and case. For an element without a name, such as
@@ -1045,16 +1051,22 @@ agent. Playwright only so far; for Cypress and Selenium the PR is unchanged.
   before → after (role and name), and the reason.
   - ❌ a different role or name: the PR is opened as a draft, and an open auto-heal PR it updates goes back to
     draft.
+  - ⚠️ ambiguous, the new locator matched several elements at once: no draft, and the line lists them, for the
+    reviewer to confirm.
   - ❓ can't be compared: no draft, and the line shows the element the locator points to now, for the reviewer to
     confirm.
   - ✅ the same role and name.
 
 This is why Playwright's `locator_priority` puts `getByRole` with a name first, then `getByLabel`,
 `getByPlaceholder` or `getByText`, and `getByTestId`, CSS or XPath only as a last resort: only the first kinds can be
-checked. Limits:
+checked. For the same reason the healers, when a locator has to change, prefer a role+name locator, then a label,
+placeholder or text locator, if one uniquely matches the same element, and keep CSS only when none does, with a short
+comment why (`AGENT-RULES.md`). Such a locator can be compared the next time it changes. Limits:
 - The probe hooks `@playwright/test` through `require`. ESM test projects, and locators built from variables,
   come out ❓.
 - An element with the same role and name, the look-alike, passes.
+- A container, such as a `div` or a custom element, has no role or name: after healing it shows as
+  `generic (no name)`, and its CSS before stays ❓.
 
 ### Nothing the agents leave runs with `APP_ENV`
 
@@ -1343,9 +1355,15 @@ These are **not** detected by the scripts and must be checked by the reviewer (t
     - a test ID, and a label without a snapshot, must be ❓ without a draft;
     - a strict-mode fix to the same link, and a page object whose locator spans lines, must be ✅;
     - a rename on `locator_renames` must pass, and be logged;
+    - a page object's container and a `const` scope that the tests only chain `getByRole` on must show their
+      element after;
+    - a locator that a test counts and that matched two elements at once must be ⚠️ ambiguous, without a draft or
+      the strict-mode error, and a mismatch must still make the draft;
     - Cypress must be skipped.
 
-    The probe's hook is checked with a stand-in `@playwright/test`;
+    The probe's hook is checked with a stand-in `@playwright/test`: actions are probed before they run and assertions
+    after, a container through the locators chained on it, two elements at once as a count and snapshots, and none
+    without waiting;
   - the platform checkout (`tests/platform-checkout/check.py`): each sparse checkout in the workflows, built with
     git as `actions/checkout` builds it, must leave out `evals/`, `tests/`, `BACKLOG.md`, `README.md` and
     `.github/`, and must hold every platform path the job's steps, scripts and agents name. The scripts must run
@@ -1367,7 +1385,7 @@ These are **not** detected by the scripts and must be checked by the reviewer (t
     the permission tests always run there;
   - the locator check end to end (`tests/locator-probe/run.sh`). A TypeScript Playwright project like the
     consumers' (its own fixtures, a page object, `expect` assertions) runs its healed tests in Chromium with the
-    probe preloaded. The PR section must then show one match, two unknown and two mismatches;
+    probe preloaded. The PR section must then show one match, two mismatches, one ambiguous and five unknown;
   - Playwright's healer with the real Playwright (`tests/playwright-healer/run.sh`). `stage-agents.sh` stages the
     healer that `playwright init-agents` writes for each engine, and both engines' healers must get the same MCP
     tools. The staged test MCP server must offer every one of them and run the healer's loop headless in Chromium:

@@ -20,3 +20,18 @@ test('cancels through the page object', async ({ page }) => {
 test('shows the checkout', async ({ page }) => {
   await expect(page.getByRole('button', { name: 'Checkout' })).toBeVisible();
 });
+
+test('pays through the order summary', async ({ page }) => {
+  await new AccountPage(page).payButton().click();
+});
+
+test('shows the profile card', async ({ page }) => {
+  const card = page.locator('.user-card');
+  await expect(card.getByRole('heading', { name: 'Ada' })).toBeVisible();
+});
+
+test('lists the tags', async ({ page }) => {
+  const tags = page.locator('.tag-list');
+  await expect(tags.locator('.tag')).toHaveCount(2);
+  await expect(page.locator('nav .tag')).toHaveCount(0);
+});

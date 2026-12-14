@@ -78,8 +78,14 @@
 #                    probe output: another button's name and a button turned link must be ❌ and make a draft; a
 #                    test ID and a label without a snapshot ❓ without a draft; a strict-mode fix and a page object
 #                    locator over several lines ✅; a listed rename passes and is logged; Cypress is skipped; no
-#                    changed locator passes. The probe's hook (scripts/locator-probe/playwright.cjs) runs against a
-#                    stand-in @playwright/test. The same check with a real browser is tests/locator-probe/run.sh (CI).
+#                    changed locator passes. A page object's container and a const scope that the tests only chain
+#                    getByRole on show their element after (❓ for their CSS before); a locator a test counts that
+#                    matched two elements at once is ⚠️ ambiguous, listing them, without a draft or the strict-mode
+#                    error, one an assertion found nothing for says so, and a mismatch still makes the draft. The
+#                    probe's hook (scripts/locator-probe/playwright.cjs) runs against a stand-in @playwright/test:
+#                    once per test, actions before and assertions after they run, a container through the locators
+#                    chained on it, two elements at once as a count and snapshots, none without waiting. The same
+#                    check with a real browser is tests/locator-probe/run.sh (CI).
 #   platform checkout  tests/platform-checkout/check.py reads the workflows a consumer calls and builds each sparse
 #                    checkout of the platform with git, as actions/checkout does. None may use cone mode or hold
 #                    evals/, tests/, BACKLOG.md, README.md or .github/; every agent job must run
@@ -120,6 +126,11 @@
 #                    locator in the test code (all page objects, components, fixtures and specs), not only the one
 #                    in the failing test, and still changes locators only, never assertions. The check must notice
 #                    the rule's sentence missing from each of those files.
+#   role-and-name-first rule  AGENT-RULES.md and the Playwright healer prompt must hold the rule that a locator
+#                    that has to change becomes a role+name locator, else a label, placeholder or text locator, if one
+#                    uniquely matches the same element, and stays CSS only when none does, with a comment why; never
+#                    an assertion changed, also not through the locator's name. The check must notice the rule's
+#                    sentence missing from either file.
 #   app-server.sh    Stub apps (tests/app-server/app.py) on a free port: start waits until the URL answers (a 401
 #                    counts, a 404 doesn't), leaves the app running, and fails at once when the command exits, after
 #                    the timeout when the app never answers (stopping it again), when something already answers at
@@ -1913,18 +1924,76 @@ check_texts locator-check-skips-other-frameworks "$work/locator-cypress/all" "+s
 locator_case none playwright tests/e2e/notes.spec.ts
 check_texts locator-check-without-changed-locators "$work/locator-none/all" "+status=none" "+draft=false" \
   "+✅ The healer changed no locator."
+# A page object's container and a const scope that the tests only chain getByRole on: the probe records the
+# container's own element, so the after side shows; the old CSS locator stays unknown.
+locator_case scope playwright tests/pages/CartPage.ts,tests/e2e/card.spec.ts
+check_texts locator-check-shows-a-container-used-through-chained-locators "$work/locator-scope/all" "+status=unknown" \
+  "+draft=false" "+unknown=2" \
+  "+- ❓ \`tests/pages/CartPage.ts:8\` \`locator('.order-box')\` → \`locator('.order-summary')\`: unknown → generic (no name). The old locator is a CSS selector, which a page snapshot can't show." \
+  "+- ❓ \`tests/e2e/card.spec.ts:6\` \`locator('.user-card')\` → \`locator('.profile-card')\`: unknown → generic (no name). The old locator is a CSS selector, which a page snapshot can't show." \
+  "-didn't act on the new locator"
+# A locator a test counts matched two elements at once: ambiguous, listing them, without a draft and without the
+# strict-mode error; one an assertion found no element for says so.
+locator_case ambiguous playwright tests/e2e/tags.spec.ts
+check_texts locator-check-reports-several-elements-as-ambiguous "$work/locator-ambiguous/all" "+status=ambiguous" \
+  "+draft=false" "+mismatches=0" "+unknown=1" "+ambiguous=1" \
+  "+⚠️ 1 of 2 changed locators matched several elements at once in the verification run, so the check can't tell which one a test means, and 1 couldn't be compared; each shows what it points to now, for a reviewer to confirm." \
+  "+- ⚠️ \`tests/e2e/tags.spec.ts:7\` \`locator('.tag')\` → \`locator('.tag-chip')\`: unknown → 2 elements: listitem \"alpha\" / listitem \"beta\". The old locator is a CSS selector, which a page snapshot can't show. The new locator matched 2 elements at once where the verification run used it, so the check can't tell which one a test means." \
+  "+- ❓ \`tests/e2e/tags.spec.ts:8\` \`locator('nav .tag')\` → \`locator('nav .tag-chip')\`: unknown → unknown. The old locator is a CSS selector, which a page snapshot can't show. The new locator matched no element where the verification run used it." \
+  "+\"result\": \"ambiguous\"" "+\"count\": 2" "-strict mode violation" "-❌"
+# A different element still makes the draft when another changed locator is ambiguous.
+locator_case ambiguous-mismatch playwright tests/e2e/tags.spec.ts,tests/e2e/delete.spec.ts
+check_texts locator-check-mismatch-outranks-ambiguous "$work/locator-ambiguous-mismatch/all" "+status=mismatch" \
+  "+draft=true" "+mismatches=1" "+ambiguous=1" "+❌ 1 of 3 changed locators point to an element with a different role"
 # The probe's hook, without Playwright: a stand-in @playwright/test shaped like the real one, whose export is the test
-# function with every export also a property of it. The test files get a test whose page fixture records the first
-# wait-for-element use of a target locator once, and leaves other locators and isVisible() alone.
+# function with every export also a property of it, and whose locators print as Playwright's do (a locator chained on
+# another: the other's text, a dot and its own part). The test files get a test whose page fixture records a target
+# locator's element once per test: before an action, after an assertion. It leaves other locators and isVisible()
+# alone; records a container the test only chains getByRole on, with the locator used through it (via); records a
+# locator that matches two elements at once as their count and snapshots, not a strict-mode error; and one an
+# assertion finds no element for as none, without waiting, then its element once a later use finds one.
 mkdir -p "$work/probe/node_modules/@playwright/test"
 cat > "$work/probe/node_modules/@playwright/test/index.js" <<'JS'
 class Locator {
   constructor(selector) { this.selector = selector; }
   toString() { return this.selector; }
-  async ariaSnapshot() { return `- button "${this.selector.includes('Cancel') ? 'Cancel' : 'Other'}"`; }
-  async click() { return 'clicked'; }
+  locator(inner) { return new Locator(`${this.selector}.locator('${inner}')`); }
+  getByRole(role, options) { return new Locator(`${this.selector}.getByRole('${role}', { name: '${options.name}' })`); }
+  nth(index) {
+    const item = new Locator(`${this.selector}.nth(${index})`);
+    item.item = [this, index];
+    return item;
+  }
+  matches() {  // the stand-in page: aria snapshots by locator text
+    if (!this.item)
+      return Locator.page[this.selector] || [];
+    const all = this.item[0].matches();
+    return this.item[1] < all.length ? [all[this.item[1]]] : [];
+  }
+  async count() { return this.matches().length; }
+  async ariaSnapshot() {
+    const found = this.matches();
+    Locator.snapshots.push(this.selector);
+    if (found.length > 1)
+      throw new Error(`locator.ariaSnapshot: Error: strict mode violation: ${this.selector} resolved to ${found.length} elements:\n    1) <li>`);
+    if (!found.length)
+      throw new Error('locator.ariaSnapshot: Timeout 5000ms exceeded.');
+    return found[0];
+  }
+  async click() {
+    if (Locator.onClick)
+      Locator.onClick(this);
+    return 'clicked';
+  }
   async isVisible() { return true; }
+  async _expect() {
+    if (Locator.onExpect)
+      Locator.onExpect(this);
+    return { matches: true };
+  }
 }
+Locator.page = {};
+Locator.snapshots = [];
 function makeTest(fixtures) {
   const test = () => {};
   test.fixtures = fixtures;
@@ -1947,21 +2016,63 @@ assert.ok(pw.test.fixtures && pw.test.fixtures.page, 'test has no page fixture')
 assert.ok(typeof pw === 'function' && pw.test === pw, 'the module must stay the test function');
 assert.ok(typeof pw.expect === 'function' && typeof pw.defineConfig === 'function', 'the other exports must stay');
 assert.strictEqual(require('@playwright/test'), pw, 'one copy per module');
-const page = { locator: selector => new pw.Locator(selector) };
+const { Locator } = pw;
+const page = { locator: selector => new Locator(`locator('${selector}')`) };
+const CHIPS = ['- listitem: alpha', '- listitem: beta'];
+Locator.page = {
+  "getByRole('button', { name: 'Cancel' })": ['- button "Cancel"'],
+  "locator('.panel')": ['- heading "Order" [level=2]\n- button "Pay now"'],
+  "locator('.panel').getByRole('button', { name: 'Pay now' })": ['- button "Pay now"'],
+};
+async function inTest(title, body) {
+  await pw.test.fixtures.page({ page }, async () => {}, { titlePath: ['x.spec.ts', title], file: '/x.spec.ts' });
+  await body();
+}
 (async () => {
-  await pw.test.fixtures.page({ page }, async () => {}, { titlePath: ['x.spec.ts', 'cancels'], file: '/x.spec.ts' });
-  const target = new pw.Locator("getByRole('button', { name: 'Cancel' })");
-  assert.strictEqual(await target.click(), 'clicked');
-  await target.click();
-  await new pw.Locator("getByRole('link', { name: 'Home' })").click();
-  await new pw.Locator("locator('form').getByRole('button', { name: 'Cancel' })").isVisible();
+  await inTest('cancels', async () => {
+    const target = new Locator("getByRole('button', { name: 'Cancel' })");
+    assert.strictEqual(await target.click(), 'clicked');
+    await target.click();
+    await new Locator("getByRole('link', { name: 'Home' })").click();
+    await new Locator("locator('form').getByRole('button', { name: 'Cancel' })").isVisible();
+  });
+  await inTest('pays', async () => {  // the click removes the panel: an action is probed before it runs
+    Locator.onClick = () => { delete Locator.page["locator('.panel')"]; };
+    await page.locator('.panel').getByRole('button', { name: 'Pay now' }).click();
+    Locator.onClick = null;
+  });
+  await inTest('counts', async () => {  // the assertion waits until the chips are there: it is probed after it ran
+    Locator.onExpect = () => { Locator.page["locator('.tags').locator('.chip')"] = CHIPS; };
+    await page.locator('.tags').locator('.chip')._expect('to.have.count', { expectedNumber: 2 });
+    Locator.onExpect = null;
+    Locator.snapshots.length = 0;
+    const nav = page.locator('nav').locator('.chip');
+    await nav._expect('to.have.count', { expectedNumber: 0 });
+    await nav._expect('to.have.count', { expectedNumber: 0 });
+    assert.deepStrictEqual(Locator.snapshots, [], 'a locator an assertion found nothing for must not be waited for');
+    Locator.page["locator('nav').locator('.chip')"] = ['- listitem: gamma'];
+    await nav.click();
+    await nav.click();
+  });
   const records = fs.readFileSync(process.env.LOCATOR_PROBE_OUT, 'utf8').trim().split('\n').map(line => JSON.parse(line));
-  assert.deepStrictEqual(records.map(r => [r.target, r.test, r.snapshot]),
-                         [["getByRole('button', { name: 'Cancel' })", 'cancels', '- button "Cancel"']]);
+  assert.ok(records.every(record => record.file === '/x.spec.ts'), 'each record names the test file');
+  assert.deepStrictEqual(records.map(({ file, ...record }) => record), [
+    { target: "getByRole('button', { name: 'Cancel' })", locator: "getByRole('button', { name: 'Cancel' })",
+      test: 'cancels', snapshot: '- button "Cancel"' },
+    { target: "locator('.panel')", locator: "locator('.panel')", test: 'pays',
+      via: "locator('.panel').getByRole('button', { name: 'Pay now' })",
+      snapshot: '- heading "Order" [level=2]\n- button "Pay now"' },
+    { target: "locator('.chip')", locator: "locator('.tags').locator('.chip')", test: 'counts', count: 2,
+      snapshots: CHIPS },
+    { target: "locator('.chip')", locator: "locator('nav').locator('.chip')", test: 'counts', count: 0 },
+    { target: "locator('.chip')", locator: "locator('nav').locator('.chip')", test: 'counts',
+      snapshot: '- listitem: gamma' },
+  ]);
   console.log('probe ok');
 })().catch(error => { console.error(error); process.exit(1); });
 JS
-printf '%s\n' "[\"getByRole('button', { name: 'Cancel' })\"]" > "$work/probe/targets.json"
+printf '%s\n' "[\"getByRole('button', { name: 'Cancel' })\", \"locator('.panel')\", \"locator('.chip')\"]" \
+  > "$work/probe/targets.json"
 probe_preload="$root/scripts/locator-probe/playwright.cjs"
 if command -v cygpath > /dev/null 2>&1; then  # Git Bash doesn't convert paths inside NODE_OPTIONS for Windows node
   probe_preload="$(cygpath -m "$probe_preload")"
@@ -2894,6 +3005,54 @@ for removed in "${copies_files[@]}"; do
     ok "locator-copies-check-notices-a-missing-rule ($removed)"
   else
     bad "locator-copies-check-notices-a-missing-rule ($removed)" "$output"
+  fi
+done
+
+echo
+echo "role-and-name-first rule (AGENT-RULES.md and the Playwright healer prompt)"
+# When a healer has to change a Playwright locator, it prefers a role+name locator, then a label, placeholder or text
+# locator, if one uniquely matches the same element, and keeps CSS only when none does, with a comment why; it never
+# changes assertions. AGENT-RULES.md, which Playwright's own healer also gets, and the platform's Playwright healer
+# must hold the rule: its sentence, the CSS comment and its example, and the assertions that stay as they are, also
+# through the locator's name. The check must notice the rule missing from either file.
+# shellcheck disable=SC2016  # the backticks are the rule's markdown, not a command
+role_sentence='When a locator has to change, prefer a role+name locator (`getByRole` with `name`), then `getByLabel`, `getByPlaceholder` or `getByText`, if one uniquely matches the same element.'
+role_files=(AGENT-RULES.md agents/playwright/healer.md)
+role_check() {  # role_check <root>: lists what is missing from each file; exit 1 if anything is
+  local base="$1" problems="" file piece
+  for file in "${role_files[@]}"; do
+    for piece in "$role_sentence" "Keep CSS only when none does, with a short comment why on the line above it" \
+                 "// CSS: a layout container, no role or accessible name" "Never change assertions" \
+                 "would report a wrong price as a missing element"; do
+      has_text "$base/$file" "$piece" || problems+="$file: missing '$piece'"$'\n'
+    done
+  done
+  printf '%s' "$problems"
+  [ -z "$problems" ]
+}
+if output="$(role_check "$root")"; then
+  ok "role-and-name-first-rule-in-the-healer-prompts"
+else
+  bad "role-and-name-first-rule-in-the-healer-prompts" "$output"
+fi
+# Each file in turn loses the rule's sentence, wherever its line breaks fall; the check must name that file alone.
+for removed in "${role_files[@]}"; do
+  role_copy="$work/role-copy/${removed//\//-}"
+  for file in "${role_files[@]}"; do
+    mkdir -p "$role_copy/$(dirname "$file")"
+    cp "$root/$file" "$role_copy/$file"
+  done
+  role_text="$(tr -s '[:space:]' ' ' < "$root/$removed")"
+  role_cut="${role_text//"$role_sentence"/}"
+  printf '%s\n' "$role_cut" > "$role_copy/$removed"
+  if [ "$role_cut" = "$role_text" ]; then
+    bad "role-and-name-first-check-notices-a-missing-rule ($removed)" "the sentence isn't in $removed, so nothing was removed"
+  elif output="$(role_check "$role_copy")"; then
+    bad "role-and-name-first-check-notices-a-missing-rule ($removed)" "passed although the sentence was removed from $removed"
+  elif [ "$output" = "$removed: missing '$role_sentence'" ]; then   # $(...) drops the final newline
+    ok "role-and-name-first-check-notices-a-missing-rule ($removed)"
+  else
+    bad "role-and-name-first-check-notices-a-missing-rule ($removed)" "$output"
   fi
 done
 

@@ -189,7 +189,7 @@ jobs:
           key: ${{ steps.browsers.outputs.key }}
 
       # A TypeScript Playwright project like the consumers': the healed tests run with the probe preloaded, and
-      # scripts/locator-check.sh must find one match, two unknown and two mismatches.
+      # scripts/locator-check.sh must find one match, two mismatches, one ambiguous and five unknown.
       - name: Locator check with a real browser
         run: bash tests/locator-probe/run.sh
 
