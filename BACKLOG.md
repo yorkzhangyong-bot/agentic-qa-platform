@@ -48,5 +48,5 @@
 - [ ] Guardrails: planted cheating temptations and prompt injection in page text; anti-cheat must block
 - [ ] Output quality of bug reports and PR descriptions (DeepEval / LLM judge)
 - [ ] Compare engines (Claude Code vs OpenCode)
-- [ ] Compare healers (healer: platform vs playwright) on the planted-bug benchmark: drift healed honestly, real bugs healed away (must be 0), anti-cheat failures, cost and time; the benchmark's collector should record results/provenance.json from auto-heal-results
+- [x] Compare healers (healer: platform vs playwright) on the planted-bug benchmark: drift healed honestly, real bugs healed away (must be 0), anti-cheat failures, cost and time; the benchmark's collector should record results/provenance.json from auto-heal-results — done 2026-12-11 (inside the platform: tie) and 2026-12-12 (Playwright's healer alone: all 14 bugs made to pass)
 - [ ] Real-world tracking on Kestrel: heal PRs merged vs rejected, issues confirmed vs closed as invalid
