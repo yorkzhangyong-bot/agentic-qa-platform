@@ -9,6 +9,9 @@ const ACCOUNT = `
   <button data-testid="sign-in-button">Sign in</button>
   <button>Cancel</button>
   <a href="#checkout" data-testid="checkout">Checkout</a>
+  <div class="order-summary"><h2>Order</h2><button>Pay now</button></div>
+  <div class="profile-card"><h2>Ada</h2><p>Tester of things</p></div>
+  <ul class="tag-list"><li class="tag-chip">alpha</li><li class="tag-chip">beta</li></ul>
 </main>`;
 
 // The project's own fixture, as consumer projects have: every test starts on the account page.

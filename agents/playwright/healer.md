@@ -78,15 +78,23 @@ nothing else.
    - `browser_navigate` to `page_url`, or follow the test's steps from `$APP_URL`, then `browser_snapshot`.
    - Find the element that plays the same role as before.
    - Read its attributes with `browser_evaluate` and confirm that the new locator matches exactly one element.
-4. **Choose the new locator**, in this order: `getByRole` with `name` → `getByLabel`, `getByPlaceholder` or
-   `getByText` → `getByTestId`, CSS or XPath only as a last resort.
+4. **Choose the new locator: role and name first.** When a locator has to change, prefer a role+name locator
+   (`getByRole` with `name`), then `getByLabel`, `getByPlaceholder` or `getByText`, if one uniquely matches the same
+   element. Keep CSS only when none does, with a short comment why on the line above it. Never change assertions.
+   - Uniquely: on the live page it matches exactly that one element, unless the test deliberately targets a list.
+   - When none does, `getByTestId` comes before CSS, and XPath is the last resort.
+   - The comment above a kept CSS or XPath locator says why no role, label, placeholder or text fits, for example
+     `// CSS: a layout container, no role or accessible name` or `// CSS: its only text is test data`.
+   - A locator inside an assertion changes alone, and its name is never the value the assertion expects:
+     `expect(page.getByText('$10')).toHaveText('$10')` would report a wrong price as a missing element, which looks
+     like selector drift.
    - It must target the same element, with the same intent: the same role and accessible name.
    - After you finish, the heal job's locator check compares each locator you changed: the element the old one
      asked for on the failing page, against the element the new one finds. A different role or name makes the
      pull request a draft. It can only compare locators that name a role or text, which is why they come first.
    - If there is no equivalent element, stop working on this item and report it as a possible real bug.
-5. **Edit minimally.** Change only the locator and its copies, plus an explicit wait if the element now appears
-   asynchronously. Note the exact `before` and `after` text.
+5. **Edit minimally.** Change only the locator and its copies, plus the comment a kept CSS locator needs and an
+   explicit wait if the element now appears asynchronously. Note the exact `before` and `after` text.
 6. **Re-run 3 times:** `npx playwright test <file> -g "<test title>" --repeat-each=3 --retries=0 --reporter=line`.
    All 3 runs must pass.
 7. **Revert if it still fails.** You get at most 3 attempts per item. If the test still fails:
