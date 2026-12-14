@@ -21,3 +21,9 @@
 {"locator": "locator('.receipt')", "test": "shows the order number", "file": "tests/e2e/order.spec.ts", "project": "chromium", "snapshot": "- paragraph: Paid with the key sk-fixture-record-7c1d9e"}
 {"locator": "locator('.article-body')", "test": "shows the order number", "file": "tests/e2e/order.spec.ts", "project": "chromium", "snapshot": "- paragraph: Lorem ipsum dolor sit amet. Lorem ipsum dolor sit amet. Lorem ipsum dolor sit amet. Lorem ipsum dolor sit amet. Lorem ipsum dolor sit amet. Lorem ipsum dolor sit amet. Lorem ipsum dolor sit amet. Lorem ipsum dolor sit amet. Lorem ipsum dolor sit amet. Lorem ipsum dolor sit amet. Lorem ipsum dolor sit amet. Lorem ipsum dolor sit amet. "}
 {"locator": "locator('.gone')", "test": "shows the order number", "file": "tests/e2e/order.spec.ts", "project": "chromium", "error": "locator.ariaSnapshot: Timeout 5000ms exceeded."}
+{"locator": "locator('.saved-at')", "test": "shows when the draft was saved", "file": "tests/e2e/saved.spec.ts", "project": "chromium", "snapshot": "- paragraph: Saved on 2026-12-13 at 18:54"}
+{"locator": "locator('.job-status')", "test": "shows the export job", "file": "tests/e2e/job.spec.ts", "project": "chromium", "snapshot": "- paragraph: Job 104233 started 2026-12-13T18:54:16.123Z"}
+{"locator": "locator('.page-link.current')", "test": "opens the second page", "file": "tests/e2e/paging.spec.ts", "project": "chromium", "snapshot": "- link \"Page 2\""}
+{"locator": "locator('.comment-count')", "test": "shows the comment count", "file": "tests/e2e/comments.spec.ts", "project": "chromium", "snapshot": "- paragraph: 3 comments"}
+{"locator": "locator('.ticket-no')", "test": "shows the ticket", "file": "tests/e2e/ticket.spec.ts", "project": "chromium", "snapshot": "- paragraph: Ticket 12345"}
+{"locator": "locator('.author-name')", "test": "shows the author", "file": "tests/e2e/author.spec.ts", "project": "chromium", "snapshot": "- link \"alice-qa-user-1765000000000-20\""}

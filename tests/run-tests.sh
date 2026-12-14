@@ -83,8 +83,11 @@
 #                    matched two elements at once is ⚠️ ambiguous, listing them, without a draft or the strict-mode
 #                    error, one an assertion found nothing for says so, and a mismatch still makes the draft. With the
 #                    record of the green run before the drift (tests/locator-check/record.jsonl, written by `record`
-#                    with an APP_ENV): a CSS rename that keeps the element, a test ID, an XPath and a name whose
-#                    timestamp changed are ✅, a CSS locator healed to a look-alike button is ❌ and makes the draft,
+#                    with an APP_ENV): a CSS rename that keeps the element, a test ID, an XPath, and names whose test
+#                    data changed (a long number such as an epoch timestamp, an ISO date and a time, a 6-digit id and
+#                    an ISO date-time) are ✅; names that differ in a short number (Page 2 -> Page 3, 3 -> 4 comments,
+#                    a 5-digit ticket, a user's counter next to a timestamp) are ❌ and make the draft, as is a CSS
+#                    locator healed to a look-alike button,
 #                    containers stay ❓, two elements at once match the same two; a record from outside the history,
 #                    older than 30 days or of other tests is ignored, as is a missing one, and the section says why.
 #                    The record keeps role, name and count per locator and test only: no snapshot, no container's
@@ -1998,9 +2001,27 @@ check_texts locator-check-record-matches-the-same-element "$work/locator-record-
   "+- ✅ \`tests/e2e/remove.spec.ts:6\` \`locator('.btn-remove')\` → \`locator('.btn-delete-draft')\`: button \"Remove draft\" → button \"Remove draft\". Same role and accessible name as in the green run." \
   "+- ✅ \`tests/e2e/login.spec.ts:5\` \`getByTestId('login-btn')\` → \`getByTestId('sign-in-button')\`: button \"Sign in\" → button \"Sign in\". Same role and accessible name as in the green run." \
   "+- ✅ \`tests/e2e/save.spec.ts:6\` \`locator('xpath=//button[@name=\"save\"]')\` → \`locator('//button[@name=\"save-draft\"]')\`: button \"Save\" → button \"Save\". Same role" \
-  "+- ✅ \`tests/e2e/order.spec.ts:6\` \`locator('.order-no')\` → \`locator('.order-number')\`: paragraph \"Order 1765000000000-3\" → paragraph \"Order 1765999999999-3\". Same role, and the same accessible name as in the green run apart from its numbers, which test data such as a timestamp changes from run to run." \
+  "+- ✅ \`tests/e2e/order.spec.ts:6\` \`locator('.order-no')\` → \`locator('.order-number')\`: paragraph \"Order 1765000000000-3\" → paragraph \"Order 1765999999999-3\". Same role, and the same accessible name as in the green run apart from a long number, which test data changes from run to run." \
   "+For a test ID, CSS or XPath: what it pointed to in the same test of the last green run, from the record of \`${record_commit:0:7}\`, 1 commit back, less than a day old." \
   "+\"from\": \"record\"" "+\"used\": true" "+\"back\": 1"
+# Test data in a name, which changes from run to run, doesn't count: a long number (6 or more digits, such as an epoch
+# timestamp), an ISO date, a time, an ISO date-time. Every other difference does, a short number included.
+locator_case record-test-data playwright tests/e2e/order.spec.ts,tests/e2e/saved.spec.ts,tests/e2e/job.spec.ts \
+  RECORD=green
+check_texts locator-check-record-leaves-test-data-out "$work/locator-record-test-data/all" "+status=pass" \
+  "+draft=false" "+mismatches=0" \
+  "+paragraph \"Order 1765000000000-3\" → paragraph \"Order 1765999999999-3\". Same role, and the same accessible name as in the green run apart from a long number, which test data changes from run to run." \
+  "+- ✅ \`tests/e2e/saved.spec.ts:6\` \`locator('.saved-at')\` → \`locator('.last-saved')\`: paragraph \"Saved on 2026-12-13 at 18:54\" → paragraph \"Saved on 2026-12-14 at 09:02\". Same role, and the same accessible name as in the green run apart from a date and a time, which test data changes from run to run." \
+  "+- ✅ \`tests/e2e/job.spec.ts:6\` \`locator('.job-status')\` → \`locator('.export-status')\`: paragraph \"Job 104233 started 2026-12-13T18:54:16.123Z\" → paragraph \"Job 998877 started 2026-12-14T09:02:11.456Z\". Same role, and the same accessible name as in the green run apart from a date and a long number, which test data changes from run to run."
+locator_case record-short-numbers playwright \
+  tests/e2e/paging.spec.ts,tests/e2e/comments.spec.ts,tests/e2e/ticket.spec.ts,tests/e2e/author.spec.ts RECORD=green
+check_texts locator-check-record-counts-short-numbers "$work/locator-record-short-numbers/all" "+status=mismatch" \
+  "+draft=true" "+mismatches=4" "+❌ 4 of 4 changed locators point to an element with a different role" \
+  "+- ❌ \`tests/e2e/paging.spec.ts:6\` \`locator('.page-link.current')\` → \`locator('.page-item.active a')\`: link \"Page 2\" → link \"Page 3\". The accessible name differs from the green run's." \
+  "+- ❌ \`tests/e2e/comments.spec.ts:6\` \`locator('.comment-count')\` → \`locator('.comments-total')\`: paragraph \"3 comments\" → paragraph \"4 comments\". The accessible name differs from the green run's." \
+  "+- ❌ \`tests/e2e/ticket.spec.ts:6\` \`locator('.ticket-no')\` → \`locator('.ticket-number')\`: paragraph \"Ticket 12345\" → paragraph \"Ticket 12346\". The accessible name differs from the green run's." \
+  "+- ❌ \`tests/e2e/author.spec.ts:6\` \`locator('.author-name')\` → \`locator('.author-link')\`: link \"alice-qa-user-1765000000000-20\" → link \"alice-qa-user-1765999999999-21\". The accessible name differs from the green run's." \
+  "-apart from"
 # A CSS locator healed to a look-alike, another button with the same styling, is a mismatch and makes the draft.
 locator_case record-lookalike playwright tests/e2e/archive.spec.ts,tests/e2e/remove.spec.ts RECORD=green
 check_texts locator-check-record-flags-a-look-alike "$work/locator-record-lookalike/all" "+status=mismatch" \
@@ -2048,7 +2069,7 @@ record = json.loads(text)
 problems = []
 outs = dict(line.split("=", 1) for line in open(outputs, encoding="utf-8").read().splitlines() if "=" in line)
 if outs.get("key") != f"agentic-qa-locator-record-v1-playwright-tests-{commit}" or outs.get("file") != path \
-        or outs.get("locators") != "22" or outs.get("tests") != "15":
+        or outs.get("locators") != "28" or outs.get("tests") != "21":
     problems.append(f"outputs: {outs}")
 if {key: record.get(key) for key in ("kind", "schema", "framework", "test_dir", "commit")} != {
         "kind": "agentic-qa-locator-record", "schema": 1, "framework": "playwright", "test_dir": "tests",

@@ -15,7 +15,7 @@
 #      one match, two mismatches (another button; a button that became a link), one ambiguous (the counted locator)
 #      and nine unknown (a test ID, a label the page no longer has, six CSS locators and an XPath, which show their
 #      element after); then with it: the test ID, the XPath, the two counted elements, a CSS rename and a name whose
-#      timestamp changed match, a CSS locator healed to a look-alike button is a third mismatch, and the two
+#      epoch timestamp changed match, a CSS locator healed to a look-alike button is a third mismatch, and the two
 #      containers, the label and the locator that matched nothing stay unknown. The pull request is a draft both
 #      times.
 #
@@ -181,7 +181,7 @@ button "Checkout" → link "Checkout". The role differs.
 - ✅ \`tests/account.spec.ts:43\` \`locator('.btn-remove')\` → \`locator('.btn-delete-draft')\`: button "Remove draft" → button "Remove draft". Same role and accessible name as in the green run.
 - ❌ \`tests/account.spec.ts:48\` \`locator('.btn-archive')\` → \`locator('.btn-outline')\`: button "Archive" → button "Discard". The accessible name differs from the green run's.
 - ✅ \`tests/account.spec.ts:53\` \`locator('xpath=//button[@name="save"]')\` → \`locator('//button[@name="save-draft"]')\`: button "Save" → button "Save". Same role and accessible name as in the green run.
-Same role, and the same accessible name as in the green run apart from its numbers, which test data such as a timestamp changes from run to run.
+Same role, and the same accessible name as in the green run apart from a long number, which test data changes from run to run.
 from the record of \`${green:0:7}\`, 1 commit back, less than a day old.
 LINES
 echo "locator probe: ok"

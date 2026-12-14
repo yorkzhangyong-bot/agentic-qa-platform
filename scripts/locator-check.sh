@@ -14,8 +14,10 @@
 #
 # The role must match exactly; the accessible name after normalising whitespace and case. For an element without an
 # accessible name, such as a paragraph, its text stands in for the name. Against a record, whose run had other test
-# data, names that differ only in their numbers (a timestamp) match, and so does a part the record left out because
-# it held an APP_ENV value; two elements without a role or name, such as layout containers, can't be compared.
+# data, names match that differ only in a long number (6 or more digits, such as an epoch timestamp), an ISO date or
+# a time, or in a part the record left out because it held an APP_ENV value; any other difference, a short number
+# included ("Page 2" -> "Page 3"), is a mismatch. Two elements without a role or name, such as layout containers,
+# can't be compared.
 # LOCATOR_RENAMES accepts listed name changes; each use is logged. Only a mismatch makes the pull request a draft: an
 # ambiguous or unknown side is shown for a reviewer to confirm. Playwright only so far: another framework needs an
 # adapter below, and a probe.
@@ -891,21 +893,40 @@ def clip(name):
     return norm(name)[:NAME_LIMIT]
 
 
+# What test data changes from run to run, in a name from the record: a value the record left out (APP_ENV), an ISO
+# date (with a time, maybe), a time, a long number (6 or more digits: an epoch timestamp, a generated id). Not a short
+# number: "Page 2" and "3 comments" are what the element shows, not data that changes.
+TEST_DATA = re.compile(
+    r"(?P<redacted>\*\*\*)"
+    r"|(?<!\d)(?P<date>\d{4}-\d{2}-\d{2}"
+    r"(?:[t ]\d{1,2}:\d{2}(?::\d{2}(?:[.,]\d+)?)?(?:z|[+-]\d{2}(?::?\d{2})?)?)?)(?!\d)"
+    r"|(?<!\d)(?P<time>\d{1,2}:\d{2}(?::\d{2}(?:[.,]\d+)?)?)(?!\d)"
+    r"|(?<!\d)(?P<long>\d{6,})(?!\d)")
+
+
 def recorded_match(recorded, now):
     """How a name from the record matches one from the verification run, both clipped as the record clips names:
-    "same"; "numbers" when they differ only in their numbers, which test data such as a timestamp changes from run to
-    run, or in a part the record left out as an APP_ENV value; else None."""
+    "same"; the kinds of test data they differ in (date, time, long, redacted), where only those differ: a date or
+    time for one of the same shape, a long number for another long number, a left-out APP_ENV value for any text;
+    else None."""
     full = norm(now).casefold()
     old, new = clip(recorded).casefold(), full[:NAME_LIMIT]
     if old == new:
         return "same"
-    parts = re.split(r"(\d+|\*\*\*)", old)
-    if len(parts) == 1:
+    pattern, kinds, end = [], [], 0
+    for found in TEST_DATA.finditer(old):
+        kind = found.lastgroup
+        pattern.append(re.escape(old[end:found.start()]))
+        pattern.append(".*" if kind == "redacted" else r"\d{6,}" if kind == "long" else
+                       re.sub(r"\d+", r"\\d+", re.escape(found.group())))  # the same separators, any digits
+        kinds.append(kind)
+        end = found.end()
+    if not kinds:
         return None
-    pattern = "".join(r"\d+" if part[:1].isdigit() else ".*" if part == REDACTED else re.escape(part) for part in parts)
+    pattern = "".join(pattern) + re.escape(old[end:])
     # a clipped name may end inside a number, so it only has to start the new one
     clipped = len(old) == NAME_LIMIT and re.match(pattern, full, re.S)
-    return "numbers" if re.fullmatch(pattern, new, re.S) or clipped else None
+    return tuple(dict.fromkeys(kinds)) if re.fullmatch(pattern, new, re.S) or clipped else None
 
 
 def compare_recorded(old, new, allowed, used, where):
@@ -921,10 +942,12 @@ def compare_recorded(old, new, allowed, used, where):
                             "The role and the accessible name differ from the green run's.")
     if how == "same":
         return "pass", "Same role and accessible name as in the green run."
-    if how == "numbers":
-        what = "a value from APP_ENV, which the record leaves out" if REDACTED in old[1] else \
-            "its numbers, which test data such as a timestamp changes from run to run"
-        return "pass", f"Same role, and the same accessible name as in the green run apart from {what}."
+    if how:
+        data = [label for kind, label in (("date", "a date"), ("time", "a time"), ("long", "a long number"))
+                if kind in how]
+        parts = ([" and ".join(data) + ", which test data changes from run to run"] if data else []) + \
+            (["a value from APP_ENV, which the record leaves out"] if "redacted" in how else [])
+        return "pass", f"Same role, and the same accessible name as in the green run apart from {', and '.join(parts)}."
     rename = allowed.get((norm(old[1]).casefold(), norm(new[1]).casefold()))
     if rename:
         used.append({"where": where, "old": rename[0], "new": rename[1]})

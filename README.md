@@ -1056,10 +1056,12 @@ agent. Playwright only so far; for Cypress and Selenium the PR is unchanged.
   - The accessible name must match after normalising whitespace and case. For an element without a name, such as
     a paragraph, its text stands in.
   - `locator_renames` accepts listed text changes. Each use is logged as a notice and marked in the PR.
-  - Against a record, test by test: names that differ only in their numbers match (test data such as a timestamp
-    changes from run to run), as does a part the record left out as an `APP_ENV` value. Two elements without a role
-    or name, such as layout containers, can't be compared. Two elements at once match when the old locator matched
-    the same ones.
+  - Against a record, test by test: names match that differ only in test data, which changes from run to run: a
+    long number (6 or more digits, such as an epoch timestamp in ms), an ISO date (`2026-12-14`, also with a time),
+    a time (`18:54`, `18:54:16`), or a part the record left out as an `APP_ENV` value. A short number is not test
+    data: `Page 2` → `Page 3` or `3 comments` → `4 comments` is a mismatch. Two elements without a role or name,
+    such as layout containers, can't be compared. Two elements at once match when the old locator matched the same
+    ones.
 - **Result:** one line per changed locator in the PR's "Locator check" section: `file:line`, old → new locator,
   before → after (role and name), and the reason.
   - ❌ a different role or name: the PR is opened as a draft, and an open auto-heal PR it updates goes back to
@@ -1081,7 +1083,9 @@ time it changes, with or without a record. Limits:
 - An element with the same role and name, the look-alike, passes.
 - A container, such as a `div` or a custom element, has no role or name: it shows as `generic (no name)` before
   (from a record) and after, and stays ❓.
-- Against a record, a name that differs only in its numbers passes, so `Page 2` → `Page 3` would too.
+- Against a record, only a long number (6 or more digits), an ISO date and a time count as test data. A date
+  written another way (`December 14, 2026`) or a random id with letters counts as a difference, and a 6-digit
+  number that identifies the element (`Order 100001` → `Order 100002`) passes.
 
 #### The record of a green run
 
@@ -1409,9 +1413,11 @@ These are **not** detected by the scripts and must be checked by the reviewer (t
       the strict-mode error, and a mismatch must still make the draft;
     - Cypress must be skipped;
     - with the record of the green run before the drift (written by `record` from recorded probe output and an
-      `APP_ENV`): a CSS rename that keeps the element, a test ID, an XPath and a name whose timestamp changed must
-      be ✅, a CSS locator healed to a look-alike button ❌ with a draft, containers ❓, and two elements at once
-      the same two ✅; a missing record, and one from outside the history, older than 30 days or of other tests,
+      `APP_ENV`): a CSS rename that keeps the element, a test ID, an XPath and names whose test data changed (an
+      epoch timestamp, an ISO date and a time, a 6-digit id and an ISO date-time) must be ✅; names that differ in a
+      short number (`Page 2` → `Page 3`, `3 comments` → `4 comments`, a 5-digit ticket, a user's counter next to a
+      timestamp) and a CSS locator healed to a look-alike button must be ❌ with a draft; containers ❓, and two
+      elements at once the same two ✅; a missing record, and one from outside the history, older than 30 days or of other tests,
       must leave the locator ❓ and the section must say why;
     - the record must hold role, name and count per locator and test only: no snapshot, no container's content, no
       `APP_ENV` value, names clipped; `probe`, `record` and `history` must give their outputs on their own.
@@ -1444,7 +1450,8 @@ These are **not** detected by the scripts and must be checked by the reviewer (t
     page before the app's changes, with the probe in record mode, and must pass and leave a record; then its healed
     tests, with the probe preloaded. Without the record the PR section must show one match, two mismatches, one
     ambiguous and nine unknown; with it six matches (a test ID, an XPath, the two counted elements, a CSS rename,
-    a timestamp that changed), three mismatches (also a CSS locator healed to a look-alike) and four unknown;
+    an epoch timestamp that changed), three mismatches (also a CSS locator healed to a look-alike) and four
+    unknown;
   - Playwright's healer with the real Playwright (`tests/playwright-healer/run.sh`). `stage-agents.sh` stages the
     healer that `playwright init-agents` writes for each engine, and both engines' healers must get the same MCP
     tools. The staged test MCP server must offer every one of them and run the healer's loop headless in Chromium:
