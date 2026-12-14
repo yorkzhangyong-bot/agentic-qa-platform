@@ -37,3 +37,23 @@ test('lists the tags', async ({ page }) => {
   await expect(tags.locator('.tag-chip')).toHaveCount(2);
   await expect(page.locator('nav .tag-chip')).toHaveCount(0);
 });
+
+test('removes the draft', async ({ page }) => {
+  // CSS: the button's class is all that tells it from the others
+  await page.locator('.btn-delete-draft').click();
+});
+
+test('archives the order', async ({ page }) => {
+  // CSS: the button's class is all that tells it from the others
+  await page.locator('.btn-outline').click();
+});
+
+test('saves the draft', async ({ page }) => {
+  // XPath: the button's name attribute is all that tells it from the others
+  await page.locator('//button[@name="save-draft"]').click();
+});
+
+test('shows the order number', async ({ page }) => {
+  // CSS: its only text is test data
+  await expect(page.locator('.order-number')).toBeVisible();
+});

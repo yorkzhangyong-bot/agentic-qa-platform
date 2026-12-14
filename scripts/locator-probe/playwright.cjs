@@ -1,14 +1,18 @@
 'use strict';
 /*
- * locator-probe/playwright.cjs — records what each healed locator points to in the heal job's verification run, for
- * scripts/locator-check.sh. Loaded with NODE_OPTIONS=--require; it does nothing unless LOCATOR_PROBE_TARGETS (a JSON
- * list of locators, as Playwright's locator.toString() prints them) and LOCATOR_PROBE_OUT (a file) are set.
+ * locator-probe/playwright.cjs — records what locators point to, for scripts/locator-check.sh. Loaded with
+ * NODE_OPTIONS=--require; it does nothing unless LOCATOR_PROBE_OUT (a file) is set, and in its default mode also
+ * LOCATOR_PROBE_TARGETS. Two modes:
+ *   default  the heal job's verification run: what each healed locator points to. LOCATOR_PROBE_TARGETS is a JSON list
+ *            of locators, as Playwright's locator.toString() prints them.
+ *   record   LOCATOR_PROBE_MODE=record, the test job's run: what every locator the tests use points to. A green run
+ *            keeps it as the record that a later heal job compares test-ID, CSS and XPath locators against.
  *
  * It gives the test files a `test` from @playwright/test whose `page` fixture wraps Playwright's Locator actions and
  * assertions, and the Locator methods that build one locator on another (locator(), getByRole(), filter(), ...). When
  * a test uses a locator that is a target, ends with one (a locator chained on another), or was built on one (a page
  * object's container or a `const` scope, with `.getByRole(...)` called on it later), it appends
- * {target, locator, test, file, ...} to LOCATOR_PROBE_OUT with the target's element:
+ * {target, locator, test, file, project, ...} to LOCATOR_PROBE_OUT with the target's element:
  *   snapshot          locator.ariaSnapshot(), the element's role and accessible name, when the target matches one
  *                     element;
  *   count, snapshots  when it matches several at once, as in a test that counts them: how many, and the first few;
@@ -19,11 +23,16 @@
  * their element is there; assertions after, on the state they checked, so the probe never waits for a locator that
  * matches nothing by design. It only reads the page. It leaves out the checks that don't wait, such as isVisible(),
  * so a test runs as before; an error is recorded instead of thrown.
+ * In record mode every locator a test uses, and every locator it was built on, is a target, recorded as
+ * {locator, test, file, project, ...} without `target` and `via`. Before an action it waits at most RECORD_WAIT for an
+ * element that isn't there yet, and it writes no record of an element it didn't find, except after an assertion.
  */
 const fs = require('fs');
 const Module = require('module');
 
+const RECORD = process.env.LOCATOR_PROBE_MODE === 'record';
 const TIMEOUT = 5000;
+const RECORD_WAIT = 2000;  // record mode: the most it waits before an action, so a failing run slows down little
 const LISTED = 5;  // elements snapshotted when a target matches several
 // Locator methods that wait for their element anyway, and _expect, which every expect(locator) assertion calls.
 const WAITING = ['click', 'dblclick', 'tap', 'hover', 'focus', 'blur', 'fill', 'clear', 'press', 'pressSequentially',
@@ -45,8 +54,8 @@ function readTargets() {
   }
 }
 
-const targets = readTargets();
-if (targets.length)
+const targets = RECORD ? [] : readTargets();
+if (process.env.LOCATOR_PROBE_OUT && (RECORD || targets.length))
   install(process.env.LOCATOR_PROBE_OUT);
 
 function firstLine(error) {
@@ -62,12 +71,12 @@ function printed(locator) {
 }
 
 // The element of a locator: one, several (which Playwright's strict mode won't snapshot as one), or none. Before an
-// action, a locator that matches nothing yet is waited for, as the action itself would.
-async function read(locator, before) {
+// action, a locator that matches nothing yet is waited for, up to `wait` ms, as the action itself would.
+async function read(locator, wait) {
   let count = await locator.count();
-  if (count === 1 || (count === 0 && before)) {
+  if (count === 1 || (count === 0 && wait)) {
     try {
-      return { snapshot: await locator.ariaSnapshot({ timeout: TIMEOUT }) };
+      return { snapshot: await locator.ariaSnapshot({ timeout: count ? TIMEOUT : wait }) };
     } catch (error) {
       const message = firstLine(error);
       if (!/strict mode violation/i.test(message))
@@ -84,34 +93,55 @@ async function read(locator, before) {
   return { count, snapshots };
 }
 
+// Record mode keeps a snapshot's top-level lines only: the element's own role, name and text, all the record takes from
+// it, without its content (a container's snapshot can be the whole page).
+function topLines(record) {
+  const top = snapshot => snapshot.split('\n').filter(line => line.startsWith('- ')).join('\n');
+  if (typeof record.snapshot === 'string')
+    record.snapshot = top(record.snapshot);
+  if (Array.isArray(record.snapshots))
+    record.snapshots = record.snapshots.map(top);
+}
+
 function install(out) {
   const parents = new WeakMap();  // locator -> the locator it was built on
-  const recorded = new Map();     // file, test and locator -> 'element' once an element is recorded, else 'empty'
-                                  // (or 'busy' while it is read)
+  const recorded = new Map();     // project, file, test and locator -> 'element' once an element is recorded, else
+                                  // 'empty' (or 'busy' while it is read)
   const copies = new WeakMap();
-  let current = { test: '', file: '' };
+  let current = { test: '', file: '', project: '' };
   let patched = false;
 
-  // The used locator and every locator it was built on, nearest first: each that is a target gets recorded.
+  // The used locator and every locator it was built on, nearest first: each that is a target gets recorded. `before`
+  // is true for an action, which hasn't run yet, and false for an assertion, which has.
   async function probe(used, before) {
     const via = printed(used);
     for (let node = used, depth = 0; node && depth < 50; node = parents.get(node), depth++) {
       const locator = node === used ? via : printed(node);
-      const target = locator && targets.find(item => locator === item || locator.endsWith('.' + item));
-      const key = `${current.file}\n${current.test}\n${locator}`;
+      const target = RECORD ? locator
+        : locator && targets.find(item => locator === item || locator.endsWith('.' + item));
+      const key = `${current.project}\n${current.file}\n${current.test}\n${locator}`;
       const previous = recorded.get(key);
       if (!target || previous === 'element' || previous === 'busy')
         continue;
       recorded.set(key, 'busy');  // a use running at the same time doesn't record it again
-      const record = { target, locator, test: current.test, file: current.file };
-      if (node !== used)
+      const record = RECORD ? { locator, test: current.test, file: current.file }
+        : { target, locator, test: current.test, file: current.file };
+      if (current.project)
+        record.project = current.project;
+      if (node !== used && !RECORD)
         record.via = via;
       try {
-        Object.assign(record, await read(node, before));
+        Object.assign(record, await read(node, before ? (RECORD ? RECORD_WAIT : TIMEOUT) : 0));
       } catch (error) {
         record.error = firstLine(error);
       }
-      const element = Boolean(record.snapshot) || record.count > 1;
+      if (RECORD)
+        topLines(record);
+      const element = typeof record.snapshot === 'string' || record.count > 1;  // an icon's snapshot is empty
+      if (RECORD && !element && (before || record.error)) {
+        recorded.set(key, previous);  // nothing found before an action, or nothing read: a later use tries again
+        continue;
+      }
       recorded.set(key, element ? 'element' : 'empty');
       if (!element && previous === 'empty')
         continue;  // still no element: the first record says so already
@@ -170,7 +200,8 @@ function install(out) {
       page: async ({ page }, use, testInfo) => {
         try {
           patch(page);
-          current = { test: testInfo.titlePath.slice(1).join(' > '), file: testInfo.file };
+          current = { test: testInfo.titlePath.slice(1).join(' > '), file: testInfo.file,
+            project: (testInfo.project && testInfo.project.name) || '' };
         } catch (error) {
           // never stop a test
         }

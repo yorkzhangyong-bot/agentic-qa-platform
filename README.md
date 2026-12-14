@@ -57,8 +57,8 @@ inside the same safety layer:
 - **Verification run.** After healing, the whole suite runs once more, with the app's own environment, and its
   results go into the pull request.
 - **Locator check.** A script, not an agent, checks that each changed locator still points to an element with the
-  same role and accessible name. A mismatch makes the pull request a draft. Playwright only so far; see
-  [Locator check](#locator-check).
+  same role and accessible name. For a test ID, CSS or XPath, "before" comes from the record of the last green run.
+  A mismatch makes the pull request a draft. Playwright only so far; see [Locator check](#locator-check).
 - **Secret isolation.** The app's own secrets (`APP_ENV`) reach only the test runs, never an agent step, and each
   agent step gets only its engine's API key. Agents can't push, run only an allowlisted shell (Playwright's healer
   has none) and are denied `/proc`, where other processes' environments can be read; see [Security](#security).
@@ -154,8 +154,9 @@ test-and-heal.yml
 
   config          _select-framework.yml validates the engine and reads frameworks/<framework>.json
   test            check out the commit, install-deps.sh, install-browsers.sh (Playwright), load-app-env.sh,
-                  app-server.sh start (app_start_command; with APP_ENV), run tests, app-server.sh stop,
-                  write-summary.sh, upload "test-results"
+                  app-server.sh start (app_start_command; with APP_ENV), run tests (Playwright: the locator probe
+                  in record mode), app-server.sh stop, write-summary.sh, upload "test-results"; after a green run
+                  locator-check.sh record → artifact "locator-record-<sha>" and the Actions cache
   triage          check out the same commit, parse-report.sh → results/failures.json, stage-agents.sh,
                   app-server.sh start (without APP_ENV), run-agent.sh triage → results/triage.json,
                   app-server.sh stop, check-triage.sh (fails without a usable result),
@@ -165,7 +166,8 @@ test-and-heal.yml
                   Playwright's healer), check-workspace.sh check (the job stops if the healer changed files outside
                   the test dir), app-server.sh stop, app-server.sh start (with APP_ENV), verification run, app-server.sh stop,
                   anti-cheat.sh, run-agent.sh pr-writer → PR_BODY.md, locator-check.sh (draft on a
-                  changed element), open PR auto-heal/<run_id> (or update + comment on the open one)
+                  changed element; before for test IDs, CSS and XPath from the cached record of the last green
+                  run), open PR auto-heal/<run_id> (or update + comment on the open one)
   report-defects  report-defects.sh prepare → results/defect-candidates.json,
                   run-agent.sh defect-reporter → results/defects/<slug>.md,
                   report-defects.sh publish → a new issue, or a comment on the open one
@@ -278,7 +280,8 @@ OpenCode's known gaps:
 │   ├── check-triage.sh          fails the triage job when results/triage.json classifies nothing
 │   ├── check-platform-checkout.sh  fails an agent job if .agentic-qa/ holds evals/, tests/ or BACKLOG.md
 │   ├── locator-check.sh         healed locators: same role and accessible name as before? (no AI)
-│   ├── locator-probe/           playwright.cjs: records the healed locators' elements in the verification run
+│   ├── locator-probe/           playwright.cjs: records the healed locators' elements in the verification run,
+│   │                            and in record mode those of every locator a test run uses
 │   ├── report-defects.sh        REAL_BUG failures → fingerprinted candidates → GitHub issues (no AI)
 │   ├── install-deps.sh          the framework's install commands, each retried when it fails
 │   ├── install-browsers.sh      Playwright browsers: apt retried, a launch check, the cache key
@@ -293,7 +296,8 @@ OpenCode's known gaps:
 │   ├── report-defects/          triage + failures fixtures, expected candidates, sample defect reports
 │   ├── load-app-env/            APP_ENV fixtures (*.env) + expected $GITHUB_ENV
 │   ├── app-server/              app.py: a stand-in app for the app-server.sh tests
-│   ├── locator-check/           tests before and after healing, a failing run, recorded probe output
+│   ├── locator-check/           tests before and after healing, a failing run, recorded probe output, a green
+│   │                            run's probe output in record mode
 │   ├── locator-probe/           a TypeScript Playwright project: the locator check with a real browser (CI)
 │   ├── playwright-healer/       healer: playwright and generator: playwright: stand-ins for Playwright's CLI and
 │   │                            test MCP server, and a project for the check with the real Playwright (CI)
@@ -423,6 +427,9 @@ How it runs:
   not GitHub's merge commit. It runs the suite with `continue-on-error`, writes the [job summary](#job-summary)
   and always uploads the `test-results` artifact: `results/`, the reports and, for Playwright, the
   `error-context.md` Playwright saves for each failed attempt (the errors, a page snapshot and the test source).
+  For Playwright the run has the locator probe in record mode, and a green run keeps the
+  [record](#the-record-of-a-green-run) the locator check of a later heal job compares test-ID, CSS and XPath
+  locators against.
 - **`triage`** runs only when the tests failed, and is skipped for pull requests from forks, which don't receive
   secrets. It checks out exactly the SHA the test job tested.
   - It restores the `test-results` artifact, so each `error-context.md` is where its failure's `Error Context:`
@@ -447,7 +454,8 @@ How it runs:
     don't block the PR.
   - After the pr-writer, the [locator check](#locator-check) adds a "Locator check" section to the PR description
     and the job summary. If a changed locator now points to an element with another role or name, the PR is a
-    draft.
+    draft. For a test ID, CSS or XPath it restores the [record](#the-record-of-a-green-run) of the last green run
+    from the Actions cache; the commits it may come from are listed before the healer runs.
   - The pr-writer agent runs with 20 turns.
   - The job's timeout is 90 minutes.
   - With `healer: playwright` the healer is Playwright's own; see
@@ -1031,8 +1039,9 @@ agent. Playwright only so far; for Cypress and Selenium the PR is unchanged.
 - **Before:** what the old locator asked for, on the failing run's page snapshot (`error-context.md`, from fresh
   copies of the `test-results` and `triage` artifacts, which no agent touched).
   - Where the page no longer has it, what the old locator itself names: `getByRole` with a name.
-  - Unknown for a test ID, CSS or XPath, which a page snapshot can't show. Also unknown for a label or text the
-    page no longer has, and for a locator built from variables.
+  - For a test ID, CSS or XPath, which a page snapshot can't show: what it pointed to in the same test of the last
+    green run, from that run's [record](#the-record-of-a-green-run). Unknown without a record.
+  - Also unknown for a label or text the page no longer has, and for a locator built from variables.
 - **After:** the element the new locator resolved to in the verification run.
   `scripts/locator-probe/playwright.cjs`, preloaded with `NODE_OPTIONS=--require`, records
   `locator.ariaSnapshot()` the first time a test uses each changed locator. It only reads the page.
@@ -1047,6 +1056,12 @@ agent. Playwright only so far; for Cypress and Selenium the PR is unchanged.
   - The accessible name must match after normalising whitespace and case. For an element without a name, such as
     a paragraph, its text stands in.
   - `locator_renames` accepts listed text changes. Each use is logged as a notice and marked in the PR.
+  - Against a record, test by test: names match that differ only in test data, which changes from run to run: a
+    long number (6 or more digits, such as an epoch timestamp in ms), an ISO date (`2026-12-14`, also with a time),
+    a time (`18:54`, `18:54:16`), or a part the record left out as an `APP_ENV` value. A short number is not test
+    data: `Page 2` → `Page 3` or `3 comments` → `4 comments` is a mismatch. Two elements without a role or name,
+    such as layout containers, can't be compared. Two elements at once match when the old locator matched the same
+    ones.
 - **Result:** one line per changed locator in the PR's "Locator check" section: `file:line`, old → new locator,
   before → after (role and name), and the reason.
   - ❌ a different role or name: the PR is opened as a draft, and an open auto-heal PR it updates goes back to
@@ -1059,14 +1074,50 @@ agent. Playwright only so far; for Cypress and Selenium the PR is unchanged.
 
 This is why Playwright's `locator_priority` puts `getByRole` with a name first, then `getByLabel`,
 `getByPlaceholder` or `getByText`, and `getByTestId`, CSS or XPath only as a last resort: only the first kinds can be
-checked. For the same reason the healers, when a locator has to change, prefer a role+name locator, then a label,
-placeholder or text locator, if one uniquely matches the same element, and keep CSS only when none does, with a short
-comment why (`AGENT-RULES.md`). Such a locator can be compared the next time it changes. Limits:
+checked from the locator and the failing page alone. For the same reason the healers, when a locator has to change,
+prefer a role+name locator, then a label, placeholder or text locator, if one uniquely matches the same element, and
+keep CSS only when none does, with a short comment why (`AGENT-RULES.md`). Such a locator can be compared the next
+time it changes, with or without a record. Limits:
 - The probe hooks `@playwright/test` through `require`. ESM test projects, and locators built from variables,
   come out ❓.
 - An element with the same role and name, the look-alike, passes.
-- A container, such as a `div` or a custom element, has no role or name: after healing it shows as
-  `generic (no name)`, and its CSS before stays ❓.
+- A container, such as a `div` or a custom element, has no role or name: it shows as `generic (no name)` before
+  (from a record) and after, and stays ❓.
+- Against a record, only a long number (6 or more digits), an ISO date and a time count as test data. A date
+  written another way (`December 14, 2026`) or a random id with letters counts as a difference, and a 6-digit
+  number that identifies the element (`Order 100001` → `Order 100002`) passes.
+
+#### The record of a green run
+
+A test ID, CSS or XPath locator names no role or text, and the failing page no longer has its element. What it
+pointed to comes from the last run in which the tests passed:
+
+- **Record mode.** The test job always preloads the probe in record mode (Playwright). It notes, per test, every
+  locator the tests use and every locator those were built on: the role and accessible name of the element, or how
+  many elements matched and the first five. It only reads the page; before an action whose element isn't there yet
+  it waits at most 2 seconds, so a failing run slows down little. On the benchmark a green run took as long with it
+  as without (121 s and 128 s for 77 tests).
+- **The record.** After a green run (no failure; a test that passed on retry counts) `locator-check.sh record`
+  keeps, per locator and test, the role, the name (clipped to 200 characters) and the count, and nothing else from
+  the page: no snapshot, no container's content. Every `APP_ENV` value of 4 or more characters is replaced with
+  `***`. For the benchmark's 77 tests it is 66 KB.
+- **Kept by commit.** The job uploads it as the `locator-record-<sha>` artifact, kept 30 days, and saves the same
+  file to the Actions cache under `agentic-qa-locator-record-v1-<framework>-<test dir>-<sha>`. The heal job reads the
+  cache: another run's artifacts would need `actions: read`, and GitHub won't start a reusable workflow whose job
+  asks for a permission its caller doesn't grant, so every caller would have to add it. The cache needs no
+  permission and is scoped by branch: a run on a branch or pull request restores records of its own branch and of
+  the default branch, so a fork's pull request can't plant one for the default branch.
+- **Which record.** Before any agent runs, the heal job lists the tested commit and its last 49 ancestors (the
+  checkout's 50 commits). After the agents, it restores the record of the nearest of the first 10 by key, else the
+  newest record it can restore at all. The check uses it only if it comes from one of the 50 commits and is at most
+  30 days old, so a record may be up to 30 days old, like the artifact; the section names it ("the record of
+  `abc1234`, 2 commits back, 3 days old"), or says why there was none.
+- **Compared test by test.** The old locator's element in a test of the green run against the new locator's element
+  in the same test of the verification run, chained on the same locator. When no test used both, only an old
+  locator that pointed to the same element in every test is compared.
+
+Until a green run has saved a record, and for a commit older than 50 commits or 30 days, the check works as without
+one: such a locator stays ❓.
 
 ### Nothing the agents leave runs with `APP_ENV`
 
@@ -1116,7 +1167,8 @@ These are **not** detected by the scripts and must be checked by the reviewer (t
 - **An assertion re-targeted to a different element.** If only the locator inside an assertion changes, anti-cheat
   passes even when the new locator points at another element. `anti-cheat.sh` lists every such line under
   "review needed" (also in `results/anti-cheat.txt`), so each one can be confirmed by a human. For Playwright the
-  [locator check](#locator-check) catches a different role or name; it can't tell look-alikes apart, or check ❓
+  [locator check](#locator-check) catches a different role or name, for a test ID, CSS or XPath against the
+  record of the last green run; it can't tell apart look-alikes with the same role and name, or check ❓
   locators.
 - **Changed test steps.** Removed or reordered actions that aren't assertions, and changed fixtures or test data,
   are allowed by the script.
@@ -1359,11 +1411,21 @@ These are **not** detected by the scripts and must be checked by the reviewer (t
       element after;
     - a locator that a test counts and that matched two elements at once must be ⚠️ ambiguous, without a draft or
       the strict-mode error, and a mismatch must still make the draft;
-    - Cypress must be skipped.
+    - Cypress must be skipped;
+    - with the record of the green run before the drift (written by `record` from recorded probe output and an
+      `APP_ENV`): a CSS rename that keeps the element, a test ID, an XPath and names whose test data changed (an
+      epoch timestamp, an ISO date and a time, a 6-digit id and an ISO date-time) must be ✅; names that differ in a
+      short number (`Page 2` → `Page 3`, `3 comments` → `4 comments`, a 5-digit ticket, a user's counter next to a
+      timestamp) and a CSS locator healed to a look-alike button must be ❌ with a draft; containers ❓, and two
+      elements at once the same two ✅; a missing record, and one from outside the history, older than 30 days or of other tests,
+      must leave the locator ❓ and the section must say why;
+    - the record must hold role, name and count per locator and test only: no snapshot, no container's content, no
+      `APP_ENV` value, names clipped; `probe`, `record` and `history` must give their outputs on their own.
 
     The probe's hook is checked with a stand-in `@playwright/test`: actions are probed before they run and assertions
     after, a container through the locators chained on it, two elements at once as a count and snapshots, and none
-    without waiting;
+    without waiting; in record mode every locator and the ones it was built on, waiting at most 2 seconds before an
+    action;
   - the platform checkout (`tests/platform-checkout/check.py`): each sparse checkout in the workflows, built with
     git as `actions/checkout` builds it, must leave out `evals/`, `tests/`, `BACKLOG.md`, `README.md` and
     `.github/`, and must hold every platform path the job's steps, scripts and agents name. The scripts must run
@@ -1384,8 +1446,12 @@ These are **not** detected by the scripts and must be checked by the reviewer (t
   - the fixture tests, with Claude Code and OpenCode installed at the versions the workflows use by default, so
     the permission tests always run there;
   - the locator check end to end (`tests/locator-probe/run.sh`). A TypeScript Playwright project like the
-    consumers' (its own fixtures, a page object, `expect` assertions) runs its healed tests in Chromium with the
-    probe preloaded. The PR section must then show one match, two mismatches, one ambiguous and five unknown;
+    consumers' (its own fixtures, a page object, `expect` assertions) first runs its tests before healing on the
+    page before the app's changes, with the probe in record mode, and must pass and leave a record; then its healed
+    tests, with the probe preloaded. Without the record the PR section must show one match, two mismatches, one
+    ambiguous and nine unknown; with it six matches (a test ID, an XPath, the two counted elements, a CSS rename,
+    an epoch timestamp that changed), three mismatches (also a CSS locator healed to a look-alike) and four
+    unknown;
   - Playwright's healer with the real Playwright (`tests/playwright-healer/run.sh`). `stage-agents.sh` stages the
     healer that `playwright init-agents` writes for each engine, and both engines' healers must get the same MCP
     tools. The staged test MCP server must offer every one of them and run the healer's loop headless in Chromium:
