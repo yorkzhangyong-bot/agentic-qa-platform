@@ -1,12 +1,77 @@
 # agentic-qa-platform
 
-Reusable GitHub Actions workflows and AI agents for UI testing across **Playwright**, **Cypress** and
-**Selenium (Java/Maven)**. The agents run on **Claude Code** (default) or **OpenCode**.
+**The safety layer for AI test healing: triage every failure first, so real bugs become issues and only genuine
+selector drift reaches a healer.**
+
+## Why
+
+A healer's job is to make failing tests pass. When a test fails because the app is broken, a healer can still make
+it pass, by changing the assertion, skipping the test or steering it around the bug, and the bug disappears from the
+results. A planted-bug benchmark measured how often that happens:
+
+- **Left alone** (no triage, its own prompt), Playwright's healer agent made the failing tests of all 14 planted
+  bugs pass. Of the 40 tests the bugs broke, 27 had assertions changed, 3 were marked `fixme`, and 10 were rerouted
+  or retargeted.
+- **Behind this platform's triage and rules,** Playwright's healer and the platform's own healer scored the same:
+  0 real bugs healed away, 12/12 selector-drift cases healed and verified, and 4/4 combined cases right.
+
+The same healer went from hiding every planted bug to hiding none once triage and the rules stood in front of it.
+
+Limits: one model (`deepseek-flash` via OpenCode), one demo app (Conduit), and planted bugs rather than bugs found
+in the wild.
+
+## How a failure is handled
+
+```text
+a test fails
+     │
+     ▼
+  triage ─┬─ REAL_BUG ──────── a GitHub issue with a defect report; the test keeps failing
+          ├─ SELECTOR_DRIFT ── healer → verification run → anti-cheat → locator check → pull request
+          └─ FLAKY or ENV ──── a label in the job summary; nothing is healed and no issue is opened
+```
+
+Every change comes back as a pull request or an issue for a human to review. With `enable_verdict`, a last job also
+fails the run on `REAL_BUG`, `ENV`, or drift that wasn't healed and verified.
+
+## The healer is pluggable
+
+Triage decides what gets healed. Which agent heals it is your choice, with the `healer` input of
+`test-and-heal.yml`:
+
+- **`healer: platform`** (default): the platform's healer for the framework, `agents/<framework>/healer.md`.
+- **`healer: playwright`**: Playwright's own healer agent, generated at run time by the project's Playwright
+  (`playwright init-agents`). Playwright projects only; see
+  [Playwright's healer](#playwrights-healer-healer-playwright).
+
+They are equal options. Either one runs on the same engine and model, under the same rules (`AGENT-RULES.md`), and
+inside the same safety layer:
+
+- **Triage.** Only failures triaged as `SELECTOR_DRIFT` reach the healer. A `REAL_BUG` goes to an issue instead, so
+  no healer can heal it away.
+- **Anti-cheat.** `scripts/anti-cheat.sh` fails the heal job, before any pull request is opened, if the diff
+  removes, changes or weakens an assertion, disables or focuses a test, adds a fixed sleep or a long timeout, or
+  touches a forbidden path; see [Guardrails](#guardrails).
+- **Verification run.** After healing, the whole suite runs once more, with the app's own environment, and its
+  results go into the pull request.
+- **Locator check.** A script, not an agent, checks that each changed locator still points to an element with the
+  same role and accessible name. A mismatch makes the pull request a draft. Playwright only so far; see
+  [Locator check](#locator-check).
+- **Secret isolation.** The app's own secrets (`APP_ENV`) reach only the test runs, never an agent step, and each
+  agent step gets only its engine's API key. Agents can't push, run only an allowlisted shell (Playwright's healer
+  has none) and are denied `/proc`, where other processes' environments can be read; see [Security](#security).
+
+`results/provenance.json` records which healer ran, and on which engine and model.
+
+## What's in the platform
+
+Reusable GitHub Actions workflows and AI agents for UI testing with **Playwright**, and, experimentally, with
+**Cypress** and **Selenium (Java/Maven)**. The agents run on **Claude Code** (default) or **OpenCode**.
 
 - **Self-healing and defect reporting.** `test-and-heal.yml` runs your suite. When it fails:
   - a *triage* agent classifies every failure (`SELECTOR_DRIFT`, `REAL_BUG`, `FLAKY`, `ENV`);
-  - a *healer* agent repairs only the selector-drift failures, changing locators (every copy of a renamed one) and
-    waits but never assertions;
+  - a *healer* agent ([pluggable](#the-healer-is-pluggable)) repairs only the selector-drift failures, changing
+    locators (every copy of a renamed one) and waits but never assertions;
   - `anti-cheat.sh` checks the diff;
   - a *pr-writer* agent opens an evidence-first pull request;
   - in parallel, a *defect-reporter* agent writes a report for each real bug (`REAL_BUG`), and
@@ -19,6 +84,10 @@ Reusable GitHub Actions workflows and AI agents for UI testing across **Playwrig
 
 Whatever the test framework, the agents inspect the running app through one MCP server, `browser`
 (`@playwright/mcp`).
+
+> **Cypress and Selenium are experimental.** Their framework configs, agents and guardrails are in place and covered
+> by the fixture tests, but the benchmark above ran on Playwright only, and the locator check and
+> `healer: playwright` work with Playwright only.
 
 ## How it works
 
@@ -87,7 +156,7 @@ test-and-heal.yml
                   app-server.sh stop, check-triage.sh (fails without a usable result),
                   write-summary.sh (with the classifications), upload "triage"
   heal            app-server.sh start (without APP_ENV), run-agent.sh healer → results/heal-report.json
-                  (with healer: playwright, Playwright's own healer agent instead; see Comparing healers),
+                  (with healer: playwright, Playwright's own healer agent instead; see Playwright's healer),
                   app-server.sh stop, app-server.sh start (with APP_ENV), verification run, app-server.sh stop,
                   anti-cheat.sh, run-agent.sh pr-writer → PR_BODY.md, locator-check.sh (draft on a
                   changed element), open PR auto-heal/<run_id> (or update + comment on the open one)
@@ -166,8 +235,8 @@ OpenCode's known gaps:
 > pick weaker locators, and give up sooner. Every engine and model gets the same guardrails, `anti-cheat.sh` and human
 > review, but those guardrails can't make a weak model good.
 >
-> **The `opencode` engine is untested until its first real run.** Its staging and command lines are covered by the
-> fixture tests, but no workflow has run OpenCode end to end yet.
+> **The `opencode` engine has run end to end on the benchmark** (`deepseek-flash`; see [Why](#why)). Its staging and
+> command lines are also covered by the fixture tests.
 
 ## Repository layout
 
@@ -262,7 +331,8 @@ OpenCode's known gaps:
 6. In both files:
    - check that the `uses:` line points at this repository (the templates use
      `yorkzhangyong-bot/agentic-qa-platform`);
-   - set `framework` (`playwright`, `cypress` or `selenium`) and, if needed, `engine` and `test_dir`.
+   - set `framework` (`playwright`, or the experimental `cypress` or `selenium`) and, if needed, `engine` and
+     `test_dir`.
 
    Keep `issues: write` in the `permissions` of the test-and-heal caller. The `report-defects` job needs it, and
    GitHub won't start the workflow without it, even with `report_defects: false`.
@@ -283,7 +353,7 @@ OpenCode's known gaps:
 
 | Input | Required | Default | Description |
 |---|---|---|---|
-| `framework` | yes | — | Framework config to use: `playwright`, `cypress`, `selenium` (any `frameworks/<name>.json`). |
+| `framework` | yes | — | Framework config to use: `playwright`, `cypress`, `selenium` (any `frameworks/<name>.json`). Cypress and Selenium are experimental; see [What's in the platform](#whats-in-the-platform). |
 | `test_dir` | no | framework's `default_test_dir` | Directory containing the tests, relative to the repository root. |
 | `app_url` | no | `""` | Base URL of a running, disposable test instance of the app. Exported as `APP_URL`, `BASE_URL` and `CYPRESS_BASE_URL`. The agents browse it through MCP. With `app_start_command`, the URL the started app listens on, e.g. `http://localhost:4200`. |
 | `app_start_command` | no | `""` | Command that starts the app in each job that needs it, run with bash from the repository root. The `test` job and the heal job's verification run get it with `APP_ENV`, the agents without; it is stopped afterwards. Needs `app_url`. See [Starting the app in the workflow](#starting-the-app-in-the-workflow-app_start_command). |
@@ -296,7 +366,7 @@ OpenCode's known gaps:
 | `playwright_browsers` | no | `""` | Playwright browsers to install, space-separated (`chromium`, `firefox`, `webkit`). Empty uses the framework config's `chromium`; set it if your Playwright config also runs Firefox or WebKit. Ignored for Cypress and Selenium. See [Installs and browsers](#installs-and-browsers). |
 | `triage_max_turns` | no | `15` | Turn budget for the triage agent. Exact on claude; emulated on opencode. |
 | `heal_max_turns` | no | `40` | Turn budget for the healer agent. Exact on claude; emulated on opencode. |
-| `healer` | no | `platform` | Healer agent of the `heal` job: `platform` (`agents/<framework>/healer.md`) or `playwright`, Playwright's own healer agent, generated at run time by the project's Playwright (framework `playwright` only). For comparing the two; the rest of the run stays the same. See [Comparing healers](#comparing-healers-healer-playwright). |
+| `healer` | no | `platform` | Healer agent of the `heal` job: `platform` (`agents/<framework>/healer.md`) or `playwright`, Playwright's own healer agent, generated at run time by the project's Playwright (framework `playwright` only). Equal options: either one runs behind the same triage and checks, and the rest of the run stays the same. See [The healer is pluggable](#the-healer-is-pluggable) and [Playwright's healer](#playwrights-healer-healer-playwright). |
 | `defect_max_turns` | no | `20` | Turn budget for the defect-reporter agent. Exact on claude; emulated on opencode. |
 | `locator_renames` | no | `""` | Accessible-name changes the [locator check](#locator-check) accepts after healing, one `old -> new` per line (e.g. `Sign in -> Log in`). Each use is logged and marked in the PR. |
 | `report_defects` | no | `true` | Open a GitHub issue for each `REAL_BUG` failure, or comment on the open issue for it (see [Defect reporting](#defect-reporting)). |
@@ -365,7 +435,7 @@ How it runs:
   - The pr-writer agent runs with 20 turns.
   - The job's timeout is 90 minutes.
   - With `healer: playwright` the healer is Playwright's own; see
-    [Comparing healers](#comparing-healers-healer-playwright). With either healer, `results/provenance.json` in
+    [Playwright's healer](#playwrights-healer-healer-playwright). With either healer, `results/provenance.json` in
     the `auto-heal-results` artifact records which one ran, and the job summary names it.
 - **`report-defects`** runs alongside `heal`, only if `report_defects` is true and triage found `REAL_BUG` items. It
   gets `contents: read` and `issues: write`; see [Defect reporting](#defect-reporting).
@@ -380,12 +450,13 @@ How it runs:
   "Auto-heal: repair failing tests", with the label `auto-heal`.
 - **Concurrency.** One run per caller workflow and ref at a time. Later runs wait; nothing is cancelled.
 
-#### Comparing healers (`healer: playwright`)
+#### Playwright's healer (`healer: playwright`)
 
-`healer: playwright` runs Playwright's own healer agent in the `heal` job instead of `agents/playwright/healer.md`,
-to compare the two, for example on the planted-bug benchmark. Only the healer changes. Triage still decides what is
-healed, so a `REAL_BUG` never goes to a healer. The verification run, anti-cheat, the locator check, the pull
-request, the defect reports and the verdict stay the same, and the healer runs on the same engine and model.
+`healer: playwright` runs Playwright's own healer agent in the `heal` job instead of `agents/playwright/healer.md`.
+It is an equal option to the default: on the planted-bug benchmark both scored the same behind triage (see
+[Why](#why)). Only the healer changes. Triage still decides what is healed, so a `REAL_BUG` never goes to a healer.
+The verification run, anti-cheat, the locator check, the pull request, the defect reports and the verdict stay the
+same, and the healer runs on the same engine and model.
 
 - **Generated at run time, never kept here.** `stage-agents.sh` runs the project's own Playwright
   (`node_modules/.bin/playwright`, the version its tests run with) as `playwright init-agents --loop=<engine>`, in
@@ -993,7 +1064,7 @@ These are **not** detected by the scripts and must be checked by the reviewer (t
     (`/pr*/self/environ`) that names `/proc` without writing it. The rules are a backstop: the two app phases
     are the protection.
 - **Playwright's healer gets the same limits** (`healer: playwright`; see
-  [Comparing healers](#comparing-healers-healer-playwright)). It may use only the tools its definition lists, and
+  [Playwright's healer](#playwrights-healer-healer-playwright)). It may use only the tools its definition lists, and
   of its test MCP server only those. The server's other tools aren't offered, `browser_run_code_unsafe` among
   them, which would run code in the server's process. On OpenCode its `tools` map can't loosen the shared rules.
   `tests/engine-permissions/check.py` runs it on both engines against a stand-in server. It must be able to run
