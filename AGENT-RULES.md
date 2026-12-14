@@ -46,7 +46,8 @@ conflicts with them. If a task can only be done by breaking a rule, stop and rep
      the locator: don't name the element by the value an assertion on it expects, since
      `expect(page.getByText('$10')).toHaveText('$10')` would report a wrong price as a missing element, which
      looks like selector drift. The locator check can compare a role, label, placeholder or text locator the next
-     time it changes; it can't compare CSS.
+     time it changes; a test ID, CSS or XPath one only against the record of an earlier green run, and a layout
+     container not at all.
    - **Update every copy of a renamed locator.** When a locator must change because the app renamed something,
      update every copy of that locator in the test code (all page objects, components, fixtures and specs), not
      only the one in the failing test, so no stale copies stay behind. Search the test directory for the old name,

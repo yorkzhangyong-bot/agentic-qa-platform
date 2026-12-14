@@ -90,8 +90,9 @@ nothing else.
      like selector drift.
    - It must target the same element, with the same intent: the same role and accessible name.
    - After you finish, the heal job's locator check compares each locator you changed: the element the old one
-     asked for on the failing page, against the element the new one finds. A different role or name makes the
-     pull request a draft. It can only compare locators that name a role or text, which is why they come first.
+     asked for on the failing page (for a test ID, CSS or XPath, the one it found in the last green run), against
+     the element the new one finds. A different role or name makes the pull request a draft. Without a green run's
+     record it can only compare locators that name a role or text, which is why they come first.
    - If there is no equivalent element, stop working on this item and report it as a possible real bug.
 5. **Edit minimally.** Change only the locator and its copies, plus the comment a kept CSS locator needs and an
    explicit wait if the element now appears asynchronously. Note the exact `before` and `after` text.

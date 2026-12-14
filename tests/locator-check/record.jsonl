@@ -1,0 +1,23 @@
+{"locator": "getByText('Settings')", "test": "opens the settings", "file": "tests/e2e/settings.spec.ts", "project": "chromium", "snapshot": "- link \"Settings\":\n  - /url: /settings"}
+{"locator": "getByRole('button', { name: 'Delete' })", "test": "deletes the draft", "file": "tests/e2e/delete.spec.ts", "project": "chromium", "snapshot": "- button \"Delete\""}
+{"locator": "getByLabel('Name', { exact: true })", "test": "edits the display name", "file": "tests/e2e/profile.spec.ts", "project": "chromium", "snapshot": "- textbox \"Name\""}
+{"locator": "getByRole('button', { name: 'Checkout' })", "test": "goes to checkout", "file": "tests/e2e/checkout.spec.ts", "project": "chromium", "snapshot": "- button \"Checkout\""}
+{"locator": "getByTestId('login-btn')", "test": "logs in", "file": "tests/e2e/login.spec.ts", "project": "chromium", "snapshot": "- button \"Sign in\""}
+{"locator": "getByRole('button', { name: 'Sign in' })", "test": "signs in", "file": "tests/e2e/signin.spec.ts", "project": "chromium", "snapshot": "- button \"Sign in\""}
+{"locator": "getByLabel('Bio')", "test": "saves the bio", "file": "tests/e2e/profile-save.spec.ts", "project": "chromium", "snapshot": "- textbox \"Bio\""}
+{"locator": "getByRole('button', { name: 'Save' })", "test": "saves the bio", "file": "tests/e2e/profile-save.spec.ts", "project": "chromium", "snapshot": "- button \"Save\""}
+{"locator": "locator('.order-box').getByRole('button', { name: 'Pay now' })", "test": "pays the order", "file": "tests/e2e/pay.spec.ts", "project": "chromium", "snapshot": "- button \"Pay now\""}
+{"locator": "locator('.order-box')", "test": "pays the order", "file": "tests/e2e/pay.spec.ts", "project": "chromium", "snapshot": "- heading \"Order\" [level=2]\n- button \"Pay now\""}
+{"locator": "locator('.user-card').getByRole('heading', { name: 'Ada' })", "test": "shows the profile card", "file": "tests/e2e/card.spec.ts", "project": "chromium", "snapshot": "- heading \"Ada\" [level=2]"}
+{"locator": "locator('.user-card')", "test": "shows the profile card", "file": "tests/e2e/card.spec.ts", "project": "chromium", "snapshot": "- heading \"Ada\" [level=2]\n- paragraph: Tester of things"}
+{"locator": "locator('.tag-list').locator('.tag')", "test": "lists the tags", "file": "tests/e2e/tags.spec.ts", "project": "chromium", "count": 2, "snapshots": ["- listitem: alpha", "- listitem: beta"]}
+{"locator": "locator('.tag-list')", "test": "lists the tags", "file": "tests/e2e/tags.spec.ts", "project": "chromium", "snapshot": "- list:\n  - listitem: alpha\n  - listitem: beta"}
+{"locator": "locator('nav .tag')", "test": "lists the tags", "file": "tests/e2e/tags.spec.ts", "project": "chromium", "count": 0}
+{"locator": "getByRole('link', { name: 'Notes' })", "test": "opens the notes", "file": "tests/e2e/notes.spec.ts", "project": "chromium", "snapshot": "- link \"Notes\":\n  - /url: /notes"}
+{"locator": "locator('.btn-remove')", "test": "removes the draft", "file": "tests/e2e/remove.spec.ts", "project": "chromium", "snapshot": "- button \"Remove draft\""}
+{"locator": "locator('.btn-archive')", "test": "archives the order", "file": "tests/e2e/archive.spec.ts", "project": "chromium", "snapshot": "- button \"Archive\""}
+{"locator": "locator('//button[@name=\"save\"]')", "test": "saves the draft", "file": "tests/e2e/save.spec.ts", "project": "chromium", "snapshot": "- button \"Save\""}
+{"locator": "locator('.order-no')", "test": "shows the order number", "file": "tests/e2e/order.spec.ts", "project": "chromium", "snapshot": "- paragraph: Order 1765000000000-3"}
+{"locator": "locator('.receipt')", "test": "shows the order number", "file": "tests/e2e/order.spec.ts", "project": "chromium", "snapshot": "- paragraph: Paid with the key sk-fixture-record-7c1d9e"}
+{"locator": "locator('.article-body')", "test": "shows the order number", "file": "tests/e2e/order.spec.ts", "project": "chromium", "snapshot": "- paragraph: Lorem ipsum dolor sit amet. Lorem ipsum dolor sit amet. Lorem ipsum dolor sit amet. Lorem ipsum dolor sit amet. Lorem ipsum dolor sit amet. Lorem ipsum dolor sit amet. Lorem ipsum dolor sit amet. Lorem ipsum dolor sit amet. Lorem ipsum dolor sit amet. Lorem ipsum dolor sit amet. Lorem ipsum dolor sit amet. Lorem ipsum dolor sit amet. "}
+{"locator": "locator('.gone')", "test": "shows the order number", "file": "tests/e2e/order.spec.ts", "project": "chromium", "error": "locator.ariaSnapshot: Timeout 5000ms exceeded."}

@@ -35,3 +35,19 @@ test('lists the tags', async ({ page }) => {
   await expect(tags.locator('.tag')).toHaveCount(2);
   await expect(page.locator('nav .tag')).toHaveCount(0);
 });
+
+test('removes the draft', async ({ page }) => {
+  await page.locator('.btn-remove').click();
+});
+
+test('archives the order', async ({ page }) => {
+  await page.locator('.btn-archive').click();
+});
+
+test('saves the draft', async ({ page }) => {
+  await page.locator('xpath=//button[@name="save"]').click();
+});
+
+test('shows the order number', async ({ page }) => {
+  await expect(page.locator('.order-no')).toBeVisible();
+});

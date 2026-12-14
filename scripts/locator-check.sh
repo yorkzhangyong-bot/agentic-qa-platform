@@ -3,20 +3,34 @@
 # element: the same role and accessible name as before. A script compares them, not an agent.
 #
 #   before  what the old locator asked for, found on the failing run's page snapshot (error-context.md); where the
-#           page no longer has it, what the old locator itself names (getByRole with a name). Unknown for a test ID,
-#           CSS or XPath, which a page snapshot can't show, and for a locator built from variables.
+#           page no longer has it, what the old locator itself names (getByRole with a name). A test ID, CSS or XPath,
+#           which a page snapshot can't show: what it pointed to in the record of the last green run on the tested
+#           commit's history, in the same test (the record mode below). Unknown without such a record, and for a
+#           locator built from variables.
 #   after   the element the new locator resolved to in the heal job's verification run, as recorded by the probe
 #           (scripts/locator-probe/<framework>.cjs), where a test used it or a locator built on it. A new locator
 #           that matched several elements at once, as in a test that counts them, is ambiguous: the check can't tell
 #           which one a test means.
 #
 # The role must match exactly; the accessible name after normalising whitespace and case. For an element without an
-# accessible name, such as a paragraph, its text stands in for the name. LOCATOR_RENAMES accepts listed name changes;
-# each use is logged. Only a mismatch makes the pull request a draft: an ambiguous or unknown side is shown for a
-# reviewer to confirm. Playwright only so far: another framework needs an adapter below, and a probe.
+# accessible name, such as a paragraph, its text stands in for the name. Against a record, whose run had other test
+# data, names that differ only in their numbers (a timestamp) match, and so does a part the record left out because
+# it held an APP_ENV value; two elements without a role or name, such as layout containers, can't be compared.
+# LOCATOR_RENAMES accepts listed name changes; each use is logged. Only a mismatch makes the pull request a draft: an
+# ambiguous or unknown side is shown for a reviewer to confirm. Playwright only so far: another framework needs an
+# adapter below, and a probe.
+#
+# The record: a green test run preloads the probe in record mode, which notes the role, accessible name and count of
+# every locator the tests use and every locator those were built on, per test. The record keeps those and nothing
+# else from the page, without any APP_ENV value, and is kept keyed by commit (the workflow uploads it as an artifact
+# and saves it to the Actions cache). The heal job takes the record of the nearest green run on the tested commit's
+# history: from the tested commit or one of its last HISTORY - 1 ancestors, and at most MAX_AGE_DAYS days old.
 #
 # Usage:  locator-check.sh targets   before the verification run: list the changed locators for the probe
 #         locator-check.sh report    after it: compare, write the "Locator check" section
+#         locator-check.sh probe     before a test run: the probe to preload in record mode
+#         locator-check.sh record    after a green test run: write the record from what the probe noted
+#         locator-check.sh history   in the heal job, before any agent: the cache keys of the records it may use
 # Environment:
 #   FRAMEWORK          framework name, as in frameworks/<name>.json (default playwright)
 #   TEST_DIR           test directory: the healer's diff is read there (default tests)
@@ -26,22 +40,33 @@
 #                        targets.json        written by targets: each changed locator, old and new
 #                        probe-targets.json  the new locators as Playwright describes them, for the probe
 #                        after.jsonl         written by the probe during the verification run
+#                        record.jsonl        written by the probe in record mode during a test run
 #                        before/             the failing run: results/failures.json and the error-context.md files
 #                                            under test-results/, freshly downloaded so no agent touched them
+#   LOCATOR_RECORD     the record file (default $RUNNER_TEMP/agentic-qa-locator-record/locator-record.json): written
+#                      by record, read by report
+#   LOCATOR_RECORD_COMMITS  report: the commits a record may come from, nearest first, as history printed them before
+#                      any agent ran (default: git rev-list of BASE_SHA)
+#   COMMIT_SHA         record: the tested commit (default HEAD)
+#   APP_ENV            record: the app's variables; their values never go into the record
 #   LOCATOR_RENAMES    accepted accessible-name changes, one "old -> new" per line
 #   PR_BODY            pull request body the section is appended to, if it exists (default PR_BODY.md)
 # Writes (report): results/locator-check.json and results/locator-check.md, the section in PR_BODY and in
 # $GITHUB_STEP_SUMMARY. Outputs ($GITHUB_OUTPUT, also printed):
 #   targets  supported=true|false, count=<changed locators>, probe=<absolute path of the probe, or empty>
 #   report   status=pass|mismatch|ambiguous|unknown|none|unsupported, draft=true|false, mismatches=<n>, unknown=<n>,
-#            ambiguous=<n>
+#            ambiguous=<n>, record=<the record's commit, or empty>
+#   probe    probe=<absolute path of the probe, or empty when the framework has none>
+#   record   file=<the record, or empty when nothing was recorded>, key=<its cache key>, locators=<n>, tests=<n>
+#   history  key=<cache key of the tested commit's record>, restore_keys=<those of its next ancestors, one per line>,
+#            prefix=<the keys' common prefix, for the newest record>, commits=<the commits a record may come from>
 # Exit code: 0, also when locators differ; 2 for a usage error.
 set -euo pipefail
 
 mode="${1:-}"
 case "$mode" in
-  targets|report) ;;
-  *) echo "usage: locator-check.sh targets|report" >&2; exit 2 ;;
+  targets|report|probe|record|history) ;;
+  *) echo "usage: locator-check.sh targets|report|probe|record|history" >&2; exit 2 ;;
 esac
 command -v python3 > /dev/null 2>&1 || { echo "locator-check: python3 is required" >&2; exit 2; }
 
@@ -51,6 +76,8 @@ import os
 import re
 import subprocess
 import sys
+import unicodedata
+from datetime import datetime, timezone
 from pathlib import Path
 
 for stream in (sys.stdout, sys.stderr):
@@ -65,6 +92,14 @@ WORK = Path(os.environ.get("LOCATOR_CHECK_DIR") or Path(os.environ.get("RUNNER_T
 PR_BODY = Path(os.environ.get("PR_BODY") or "PR_BODY.md")
 RESULTS = Path("results")
 SOURCES = (".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs")
+RECORD_FILE = Path(os.environ.get("LOCATOR_RECORD") or
+                   Path(os.environ.get("RUNNER_TEMP") or "/tmp") / "agentic-qa-locator-record" / "locator-record.json")
+RECORD_KIND = "agentic-qa-locator-record"
+HISTORY = 50       # commits a record may come from: the tested one and its ancestors in the heal job's checkout
+NEAR = 10          # the nearest of them, whose records the heal job asks the cache for by key
+MAX_AGE_DAYS = 30  # the oldest record the check uses; the workflow keeps the artifact as long
+NAME_LIMIT = 200   # characters of a name the record keeps
+REDACTED = "***"   # stands in for an APP_ENV value in the record; it matches any text
 
 
 def say(text):
@@ -72,12 +107,15 @@ def say(text):
 
 
 def output(**values):
-    lines = [f"{key}={value}" for key, value in values.items()]
+    lines = []
+    for key, value in values.items():
+        value = str(value)
+        lines.append(f"{key}<<LOCATOR_CHECK_EOF\n{value}\nLOCATOR_CHECK_EOF" if "\n" in value else f"{key}={value}")
     if os.environ.get("GITHUB_OUTPUT"):
         with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
             fh.write("\n".join(lines) + "\n")
-    for line in lines:
-        say(line)
+    for key, value in values.items():
+        say(f"{key}={' '.join(str(value).splitlines())}")
 
 
 def git(*args):
@@ -362,6 +400,17 @@ def is_xpath(selector):
     return selector.startswith(("//", "..", "xpath=", "(//"))
 
 
+def printed_selector(selector):
+    """A locator() selector as Playwright prints it: without css=, and with xpath= only where the XPath doesn't start
+    with // or .. (Playwright 1.65)."""
+    if selector.startswith("css="):
+        return selector[4:]
+    body = selector[6:] if selector.startswith("xpath=") else selector
+    if is_xpath(selector) and not body.startswith(("//", "..")):
+        return "xpath=" + body
+    return body
+
+
 def canonical_step(name, args):
     if any(arg is DYNAMIC or (isinstance(arg, dict) and OPAQUE in arg) for arg in args):
         return None
@@ -410,10 +459,10 @@ def canonical_step(name, args):
         if isinstance(args[0], Chain):
             inner = canonical(args[0])
             return None if inner is None else f"locator({inner})"
-        return f"locator({js_quote(args[0])})" if isinstance(args[0], str) and not is_xpath(args[0]) else None
+        return f"locator({js_quote(printed_selector(args[0]))})" if isinstance(args[0], str) else None
     if name == "frameLocator":
-        ok = len(args) == 1 and isinstance(args[0], str) and not is_xpath(args[0])
-        return f"locator({js_quote(args[0])}).contentFrame()" if ok else None
+        ok = len(args) == 1 and isinstance(args[0], str)
+        return f"locator({js_quote(printed_selector(args[0]))}).contentFrame()" if ok else None
     if name in ("first", "last", "contentFrame"):
         return None if args else f"{name}()"
     if name == "nth":
@@ -679,7 +728,7 @@ def after(chain, records):
             continue
         count = record.get("count")
         count = count if isinstance(count, int) and not isinstance(count, bool) else None
-        if record.get("snapshot"):
+        if isinstance(record.get("snapshot"), str):  # an element; an icon's snapshot is empty
             found.add(element(record["snapshot"]))
         elif count is not None and count > 1:
             if crowd is None or count > crowd["count"]:
@@ -704,7 +753,12 @@ def describe(side):
     name = side["name"]
     if isinstance(name, Regex):
         return f"{side['role']} {name.source()}"
-    return f"{side['role']} {json.dumps(name, ensure_ascii=False)}" if name else f"{side['role']} (no name)"
+    if not name:
+        return f"{side['role']} (no name)"
+    # An icon font's glyph (private use) or a format character would print as nothing: show its code instead.
+    shown = "".join(f"\\u{ord(char):04x}" if unicodedata.category(char) in ("Co", "Cf", "Cn", "Cs") else char
+                    for char in json.dumps(name, ensure_ascii=False))
+    return f"{side['role']} {shown}"
 
 
 def describe_crowd(crowd):
@@ -744,6 +798,274 @@ def compare(old, new, allowed, used, where):
               "locator_renames.")
         return "pass", f"Accepted rename from locator_renames: \"{rename[0]}\" → \"{rename[1]}\"."
     return "mismatch", "The accessible name differs."
+
+
+# --- the record of a green run -----------------------------------------------------------------------------------
+
+RECORDED_KINDS = ("testid", "css", "xpath")  # old locators whose before side comes from the record
+BLANK = ("Before and after are elements without a role or accessible name, such as layout containers, which role "
+         "and name can't tell apart.")
+
+
+def rel_path(file):
+    """A test file's path relative to the repository (the current folder), with forward slashes."""
+    text = str(file or "")
+    if text and os.path.isabs(text):
+        try:
+            relative = os.path.relpath(text)
+            text = relative if not relative.startswith("..") else text
+        except ValueError:  # another drive
+            pass
+    return text.replace("\\", "/")
+
+
+def test_key(record):
+    return str(record.get("project") or ""), rel_path(record.get("file")), str(record.get("test") or "")
+
+
+def observed(record):
+    """What one probe record saw: ("element", role, name), ("crowd", count, ((role, name), ...)), ("none",) or None."""
+    count = record.get("count")
+    count = count if isinstance(count, int) and not isinstance(count, bool) else None
+    if isinstance(record.get("snapshot"), str):
+        return ("element", *element(record["snapshot"]))
+    if count is not None and count > 1:
+        return "crowd", count, tuple(element(s) for s in record.get("snapshots") or [] if isinstance(s, str) and s)
+    return ("none",) if count == 0 else None
+
+
+def recorded_state(entry):
+    """The same for an entry of a record file."""
+    count = entry.get("count")
+    if not isinstance(count, int) or isinstance(count, bool):
+        return None
+
+    def side(item):
+        return str(item.get("role") or "generic"), str(item.get("name") or "")
+    if count == 1 and isinstance(entry.get("role"), str):
+        return ("element", *side(entry))
+    if count > 1:
+        return "crowd", count, tuple(side(item) for item in entry.get("elements") or [] if isinstance(item, dict))
+    return ("none",) if count == 0 else None
+
+
+def chain_prefix(printed, text):
+    """What a printed locator is chained on, when it ends with the locator text ("" when it is the text); else None."""
+    if printed == text:
+        return ""
+    return printed[:-len(text) - 1] if printed.endswith("." + text) else None
+
+
+def keep(found, key, prefix, state):
+    """Notes what a test saw through a prefix: an element rather than none, which the probe may note first."""
+    states = found.setdefault(key, {})
+    if prefix not in states or (states[prefix][0] == "none" and state[0] != "none"):
+        states[prefix] = state
+
+
+def after_states(text, records):
+    """{test key: {prefix: state}}: what the new locator resolved to in each test of the verification run."""
+    found = {}
+    for record in records:
+        state = observed(record) if record.get("target") == text else None
+        if state is not None:
+            keep(found, test_key(record), chain_prefix(str(record.get("locator") or text), text) or "", state)
+    return found
+
+
+def record_states(text, record):
+    """{test key: {prefix: state}}: what the old locator pointed to in each test of the record's green run."""
+    found, tests = {}, record["tests"]
+    for printed, entries in record["locators"].items():
+        prefix = chain_prefix(printed, text)
+        for entry in entries if prefix is not None and isinstance(entries, list) else []:
+            index = entry.get("test") if isinstance(entry, dict) else None
+            test = tests[index] if isinstance(index, int) and 0 <= index < len(tests) else None
+            state = recorded_state(entry) if isinstance(test, list) and len(test) == 3 else None
+            if state is not None:
+                keep(found, tuple(str(part) for part in test), prefix, state)
+    return found
+
+
+def clip(name):
+    return norm(name)[:NAME_LIMIT]
+
+
+def recorded_match(recorded, now):
+    """How a name from the record matches one from the verification run, both clipped as the record clips names:
+    "same"; "numbers" when they differ only in their numbers, which test data such as a timestamp changes from run to
+    run, or in a part the record left out as an APP_ENV value; else None."""
+    full = norm(now).casefold()
+    old, new = clip(recorded).casefold(), full[:NAME_LIMIT]
+    if old == new:
+        return "same"
+    parts = re.split(r"(\d+|\*\*\*)", old)
+    if len(parts) == 1:
+        return None
+    pattern = "".join(r"\d+" if part[:1].isdigit() else ".*" if part == REDACTED else re.escape(part) for part in parts)
+    # a clipped name may end inside a number, so it only has to start the new one
+    clipped = len(old) == NAME_LIMIT and re.match(pattern, full, re.S)
+    return "numbers" if re.fullmatch(pattern, new, re.S) or clipped else None
+
+
+def compare_recorded(old, new, allowed, used, where):
+    """(result, reason) for an element of the record (old) and one of the verification run (new), each (role, name).
+    The result is pass, mismatch, or blank when neither has a role or a name."""
+    def blank(side):
+        return side[0] == "generic" and not norm(side[1])
+    if blank(old) and blank(new):
+        return "blank", BLANK
+    how = recorded_match(old[1], new[1])
+    if old[0] != new[0]:
+        return "mismatch", ("The role differs from the green run's." if how else
+                            "The role and the accessible name differ from the green run's.")
+    if how == "same":
+        return "pass", "Same role and accessible name as in the green run."
+    if how == "numbers":
+        what = "a value from APP_ENV, which the record leaves out" if REDACTED in old[1] else \
+            "its numbers, which test data such as a timestamp changes from run to run"
+        return "pass", f"Same role, and the same accessible name as in the green run apart from {what}."
+    rename = allowed.get((norm(old[1]).casefold(), norm(new[1]).casefold()))
+    if rename:
+        used.append({"where": where, "old": rename[0], "new": rename[1]})
+        print(f"::notice title=Locator check::{where}: accepted rename \"{rename[0]}\" -> \"{rename[1]}\" from "
+              "locator_renames.")
+        return "pass", f"Accepted rename from locator_renames: \"{rename[0]}\" → \"{rename[1]}\"."
+    return "mismatch", "The accessible name differs from the green run's."
+
+
+def judge(old, new, allowed, used, where):
+    """(result, reason) for what a test saw of the old locator in the green run and of the new one in the verification
+    run. The result is pass, mismatch, ambiguous, blank, or none when either matched no element."""
+    kinds = (old[0], new[0])
+    if "none" in kinds:
+        return "none", None
+    if kinds == ("element", "element"):
+        return compare_recorded(old[1:], new[1:], allowed, used, where)
+    if kinds == ("element", "crowd"):
+        return "ambiguous", (f"The new locator matched {new[1]} elements at once where the verification run used it, "
+                             "so the check can't tell which one a test means.")
+    if kinds == ("crowd", "element"):
+        return "ambiguous", (f"The old locator matched {old[1]} elements at once in the green run, and the new one a "
+                             "single element, so the check can't tell which one a test meant.")
+    if old[1] != new[1]:
+        return "ambiguous", (f"The new locator matched {new[1]} elements at once where the verification run used it, "
+                             f"the old one {old[1]} in the green run, so the check can't tell which one a test means.")
+    results = [compare_recorded(o, n, allowed, used, where) for o, n in zip(old[2], new[2])]
+    if len(old[2]) != len(new[2]) or all(result == "blank" for result, _ in results):
+        return "ambiguous", (f"The new locator matched {new[1]} elements at once, as the old one did in the green run, "
+                             "and the check can't tell them apart.")
+    bad = [reason for result, reason in results if result == "mismatch"]
+    if bad:
+        return "mismatch", (f"The new locator matched {new[1]} elements at once, as the old one did in the green run, "
+                            f"but not the same ones: {bad[0][0].lower()}{bad[0][1:]}")
+    return "pass", f"The new locator matched the same {new[1]} elements at once as the old one in the green run."
+
+
+def describe_state(state):
+    if state[0] == "element":
+        return describe({"role": state[1], "name": state[2]})
+    if state[0] == "crowd":
+        return describe_crowd({"count": state[1], "elements": [{"role": r, "name": n} for r, n in state[2]]})
+    return "no element"
+
+
+def against_record(kind, old, new, record, records, new_reason, allowed, used, where):
+    """(result, reason, before) for an old test ID, CSS or XPath locator, compared in each test with what the record of
+    a green run says it pointed to. before is the row's before side, or None."""
+    opaque = f"The old locator is {OPAQUE_KINDS[kind]}, which a page snapshot can't show"
+    old_text, new_text = canonical(old), canonical(new)
+    olds = record_states(old_text, record) if old_text is not None else {}
+    if not olds:
+        why = ("it is built from variables or options, so the record can't show it either" if old_text is None else
+               "the record of the green run has no test that used it")
+        return "unknown", f"{opaque}, and {why}.", None
+    news = after_states(new_text, records) if new_text is not None else {}
+    pairs, shown = [], []
+    for key, states in news.items():
+        if key not in olds:
+            continue
+        common = set(olds[key]) & set(states)  # the same use: chained on the same locator
+        pairs += [(o, n) for op, o in olds[key].items() for np_, n in states.items()
+                  if not common or (op == np_ and op in common)]
+        shown += [state for prefix, state in olds[key].items() if not common or prefix in common]
+    if not pairs:
+        shown = [state for states in olds.values() for state in states.values()]
+        distinct = {(state[1], norm(state[2]).casefold()) for state in shown if state[0] == "element"}
+        if len(distinct) == 1 and all(state[0] == "element" for state in shown):  # the same element in every test
+            pairs = [(shown[0], n) for states in news.values() for n in states.values()]
+    listed = list(dict.fromkeys(describe_state(state) for state in shown if state[0] != "none"))
+    crowds = [state for state in shown if state[0] == "crowd"]
+    side = {"from": "record", "commit": record.get("commit"),
+            "elements": [{"role": r, "name": n} for r, n in dict.fromkeys((s[1], s[2]) for s in shown
+                                                                          if s[0] == "element")],
+            "ambiguous": {"count": crowds[0][1], "elements": [{"role": r, "name": n} for r, n in crowds[0][2]]}
+            if crowds else None, "shown": " / ".join(listed) or "no element"}
+    if not pairs:
+        if not news:
+            return "unknown", f"{opaque}; the record of the green run shows it. {new_reason}", side
+        return "unknown", (f"{opaque}, and in the green run it pointed to different elements in tests that didn't use "
+                           "the new one in the verification run."), side
+    results = [judge(o, n, allowed, used, where) for o, n in pairs]
+    for wanted in ("mismatch", "ambiguous", "pass"):
+        reasons = [reason for result, reason in results if result == wanted]
+        if reasons:
+            if wanted == "pass":
+                reasons.sort(key=lambda reason: ("Accepted rename" not in reason, "apart from" not in reason))
+            return wanted, reasons[0], side
+    if any(result == "blank" for result, _ in results):
+        return "unknown", BLANK, side
+    return "unknown", ("Neither the old locator in the green run nor the new one in the verification run matched an "
+                       "element where a test used them, so there is nothing to compare."), side
+
+
+def history_commits():
+    """The commits a record may come from, nearest first: as history listed them before any agent ran, else git's."""
+    listed = (os.environ.get("LOCATOR_RECORD_COMMITS") or "").split()
+    if listed:
+        return listed[:HISTORY]
+    proc = subprocess.run(["git", "rev-list", f"--max-count={HISTORY}", BASE], capture_output=True, text=True)
+    return proc.stdout.split() if proc.returncode == 0 else []
+
+
+def ago(days):
+    return "less than a day" if days < 1 else f"{int(days)} day{'s' if int(days) != 1 else ''}"
+
+
+def load_record():
+    """(record, info): the record of an earlier green run, when the check may use it; info says which one, or why
+    none."""
+    def unused(reason, commit=None):
+        return None, {"used": False, "commit": commit, "reason": reason}
+    if not RECORD_FILE.is_file():
+        return unused("no record of a green run was found")
+    try:
+        data = json.loads(RECORD_FILE.read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError):
+        return unused("the record found can't be read")
+    if not isinstance(data, dict) or data.get("kind") != RECORD_KIND or data.get("schema") != 1 or \
+            not isinstance(data.get("tests"), list) or not isinstance(data.get("locators"), dict) or \
+            not isinstance(data.get("commit"), str):
+        return unused("the file found isn't a record this check can read")
+    commit, short = data["commit"], data["commit"][:7]
+    if data.get("framework") != FRAMEWORK or data.get("test_dir") != TEST_DIR:
+        return unused(f"the record found, of `{short}`, is of other tests: {data.get('framework')} in "
+                      f"{data.get('test_dir')}", commit)
+    commits = history_commits()
+    if commit not in commits:
+        return unused(f"the record found, of `{short}`, isn't from this commit or one of its last {HISTORY - 1} "
+                      "ancestors", commit)
+    try:
+        created = datetime.strptime(str(data.get("created")), "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+    except ValueError:
+        return unused(f"the record found, of `{short}`, has no time", commit)
+    days = (datetime.now(timezone.utc) - created).total_seconds() / 86400
+    if days > MAX_AGE_DAYS or days < -1:
+        return unused(f"the record found, of `{short}`, is {ago(abs(days))} "
+                      f"{'old, more than ' + str(MAX_AGE_DAYS) if days > 0 else 'in the future'}", commit)
+    back = commits.index(commit)
+    return data, {"used": True, "commit": commit, "back": back, "age_days": round(days, 2),
+                  "created": data["created"], "reason": None}
 
 
 def code(text):
@@ -853,34 +1175,42 @@ def run_report():
                 records.append(record)
     except OSError:
         pass
-    allowed, used, rows, entries = renames(), [], [], []
+    record, record_info = load_record()
+    allowed, used, rows, entries, opaque = renames(), [], [], [], False
     marks = {"pass": "✅", "mismatch": "❌", "ambiguous": "⚠️", "unknown": "❓"}
     for path, line, old, old_text, new, new_text in changed_locators():
         where = f"{path}:{line}"
-        old_side, old_reason = (before(target(old), failing_snapshots(path, failures, before_dir)) if old is not None
-                                else (None, "The healer added this locator; there is no old one."))
         new_sides, crowd, new_reason = after(new, records)
-        results = [compare(old_side, side_, allowed, used, where) for side_ in new_sides] \
-            if old_side and new_sides else []
-        bad = [reason for result, reason in results if result == "mismatch"]
-        if bad:
-            result, reason = "mismatch", bad[0]
-        elif crowd:  # a different element would be a mismatch; several at once can't be compared
-            result = "ambiguous"
-            reason = " ".join(part for part in (
-                old_reason, f"The new locator matched {crowd['count']} elements at once where the verification run "
-                            "used it, so the check can't tell which one a test means.") if part)
-        elif results:
-            result, reason = "pass", results[0][1]
+        goal = target(old) if old is not None else None
+        opaque = opaque or (goal is not None and goal[0] in RECORDED_KINDS)
+        if goal is not None and goal[0] in RECORDED_KINDS and record is not None:
+            result, reason, side_ = against_record(goal[0], old, new, record, records, new_reason, allowed, used, where)
+            was = side_.pop("shown") if side_ else describe(None)
         else:
-            result = "unknown"
-            reason = " ".join(part for part in (old_reason, new_reason) if part)
-        now = [describe(side_) for side_ in new_sides or []] + ([describe_crowd(crowd)] if crowd else [])
-        shown = f"{describe(old_side)} → {' / '.join(now) or describe(None)}"
-        rows.append({"file": path, "line": line, "old": old_text or None, "new": new_text,
-                     "before": None if old_side is None else {
-                         "role": old_side["role"], "from": old_side["from"],
-                         "name": old_side["name"].source() if isinstance(old_side["name"], Regex) else old_side["name"]},
+            old_side, old_reason = (before(goal, failing_snapshots(path, failures, before_dir)) if old is not None
+                                    else (None, "The healer added this locator; there is no old one."))
+            results = [compare(old_side, item, allowed, used, where) for item in new_sides] \
+                if old_side and new_sides else []
+            bad = [reason for result, reason in results if result == "mismatch"]
+            if bad:
+                result, reason = "mismatch", bad[0]
+            elif crowd:  # a different element would be a mismatch; several at once can't be compared
+                result = "ambiguous"
+                reason = " ".join(part for part in (
+                    old_reason, f"The new locator matched {crowd['count']} elements at once where the verification "
+                                "run used it, so the check can't tell which one a test means.") if part)
+            elif results:
+                result, reason = "pass", results[0][1]
+            else:
+                result = "unknown"
+                reason = " ".join(part for part in (old_reason, new_reason) if part)
+            was = describe(old_side)
+            side_ = None if old_side is None else {
+                "role": old_side["role"], "from": old_side["from"],
+                "name": old_side["name"].source() if isinstance(old_side["name"], Regex) else old_side["name"]}
+        now = [describe(item) for item in new_sides or []] + ([describe_crowd(crowd)] if crowd else [])
+        shown = f"{was} → {' / '.join(now) or describe(None)}"
+        rows.append({"file": path, "line": line, "old": old_text or None, "new": new_text, "before": side_,
                      "after": new_sides, "ambiguous": crowd, "result": result, "reason": reason})
         entries.append(f"- {marks[result]} `{where}` {code(old_text) if old_text else '(new)'} → {code(new_text)}: "
                        f"{shown}. {reason}")
@@ -907,15 +1237,26 @@ def run_report():
                    "points to now, for a reviewer to confirm.")
     else:
         summary = "✅ Every changed locator points to an element with the same role and accessible name as before."
+    if not opaque:
+        recorded = ""
+    elif record is not None:
+        back = record_info["back"]
+        recorded = (" For a test ID, CSS or XPath: what it pointed to in the same test of the last green run, from the "
+                    f"record of `{record_info['commit'][:7]}`, "
+                    + ("the tested commit itself" if back == 0 else f"{back} commit{'s' if back != 1 else ''} back")
+                    + f", {ago(record_info['age_days'])} old.")
+    else:
+        recorded = (" For a test ID, CSS or XPath, a record of the last green run on this commit's history would "
+                    f"show it, but {record_info['reason']}.")
     lines = ["## Locator check", "", summary, "", *entries]
-    lines += ["", "Before: what the old locator asked for, on the failing run's page snapshot. After: the element the "
-              "new locator resolved to in the verification run, where a test used it or a locator built on it. A "
-              "script compares role and accessible name (`scripts/locator-check.sh`)."]
+    lines += ["", "Before: what the old locator asked for, on the failing run's page snapshot." + recorded + " After: "
+              "the element the new locator resolved to in the verification run, where a test used it or a locator "
+              "built on it. A script compares role and accessible name (`scripts/locator-check.sh`)."]
     section = "\n".join(lines) + "\n"
     RESULTS.mkdir(exist_ok=True)
     (RESULTS / "locator-check.json").write_text(json.dumps(
         {"framework": FRAMEWORK, "status": status, "draft": status == "mismatch", "locators": rows,
-         "renames_used": used}, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+         "renames_used": used, "record": record_info}, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
     (RESULTS / "locator-check.md").write_text(section, encoding="utf-8")
     if PR_BODY.is_file():
         with open(PR_BODY, "a", encoding="utf-8") as fh:
@@ -925,8 +1266,104 @@ def run_report():
             fh.write(section + "\n")
     print(section)
     output(status=status, draft="true" if status == "mismatch" else "false", mismatches=mismatches, unknown=unknown,
-           ambiguous=ambiguous)
+           ambiguous=ambiguous, record=record_info["commit"] if record is not None else "")
 
 
-run_targets() if MODE == "targets" else run_report()
+def record_prefix():
+    """The cache keys' common part: one record per framework and test directory, then the commit."""
+    return f"agentic-qa-locator-record-v1-{FRAMEWORK}-{re.sub(r'[^A-Za-z0-9._-]+', '_', TEST_DIR)}-"
+
+
+def run_probe():
+    adapter = ADAPTERS.get(FRAMEWORK)
+    probe = PLATFORM / adapter["probe"] if adapter else None
+    if probe is None or not probe.is_file():
+        say(f"no probe for {FRAMEWORK} yet; the test run keeps no record.")
+        output(probe="")
+        return
+    WORK.mkdir(parents=True, exist_ok=True)
+    (WORK / "record.jsonl").unlink(missing_ok=True)
+    output(probe=str(probe.resolve()))
+
+
+def app_env_values():
+    """The values APP_ENV sets, as load-app-env.sh reads them, longest first; values under 4 characters are left, as
+    too short to be secret, which would cut up every name."""
+    values = set()
+    for line in (os.environ.get("APP_ENV") or "").splitlines():
+        line = line.rstrip("\r").lstrip()
+        if line and not line.startswith("#") and "=" in line:
+            values.add(line.split("=", 1)[1])
+    return sorted((value for value in values if len(value) >= 4), key=len, reverse=True)
+
+
+def run_record():
+    """Writes the record of a green run from what the probe noted: per locator and test, the role, the accessible
+    name and how many elements it matched. Nothing else from the page, and no APP_ENV value, goes into it."""
+    def nothing(why):
+        say(why)
+        output(file="", key="", locators=0, tests=0)
+    if FRAMEWORK not in ADAPTERS:
+        return nothing(f"no probe for {FRAMEWORK} yet; there is no record.")
+    secrets = app_env_values()
+
+    def redact(text):
+        for value in secrets:
+            text = text.replace(value, REDACTED)
+        return text
+
+    def named(role, name):
+        return {"role": role, "name": clip(redact(norm(redact(name))))}
+    try:
+        lines = (WORK / "record.jsonl").read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        lines = []
+    tests, index, found = [], {}, {}
+    for line in lines:
+        try:
+            noted = json.loads(line)
+        except ValueError:
+            continue
+        state = observed(noted) if isinstance(noted, dict) and isinstance(noted.get("locator"), str) else None
+        if state is None:
+            continue
+        key = tuple(redact(part) for part in test_key(noted))
+        if key not in index:
+            index[key] = len(tests)
+            tests.append(list(key))
+        keep(found, redact(noted["locator"]), index[key], state)
+    if not found:
+        return nothing("the probe noted no locator; there is no record.")
+    locators = {}
+    for printed in sorted(found):
+        entries = []
+        for test, state in sorted(found[printed].items()):
+            if state[0] == "element":
+                entries.append({"test": test, "count": 1, **named(state[1], state[2])})
+            elif state[0] == "crowd":
+                entries.append({"test": test, "count": state[1], "elements": [named(r, n) for r, n in state[2]]})
+            else:
+                entries.append({"test": test, "count": 0})
+        locators[printed] = entries
+    commit = (os.environ.get("COMMIT_SHA") or "").strip() or git("rev-parse", "HEAD").strip()
+    RECORD_FILE.parent.mkdir(parents=True, exist_ok=True)
+    RECORD_FILE.write_text(json.dumps(
+        {"kind": RECORD_KIND, "schema": 1, "framework": FRAMEWORK, "test_dir": TEST_DIR, "commit": commit,
+         "created": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"), "tests": tests, "locators": locators},
+        ensure_ascii=False, separators=(",", ":")) + "\n", encoding="utf-8")
+    say(f"recorded {len(locators)} locators in {len(tests)} tests of {commit[:7]}: {RECORD_FILE} "
+        f"({RECORD_FILE.stat().st_size} bytes)")
+    output(file=str(RECORD_FILE), key=record_prefix() + commit, locators=len(locators), tests=len(tests))
+
+
+def run_history():
+    """The cache keys of the records the heal job may use: the tested commit's, then its nearest ancestors'."""
+    commits = git("rev-list", f"--max-count={HISTORY}", BASE).split()
+    prefix = record_prefix()
+    output(key=prefix + commits[0], restore_keys="\n".join(prefix + commit for commit in commits[1:NEAR]),
+           prefix=prefix, commits=" ".join(commits))
+
+
+{"targets": run_targets, "report": run_report, "probe": run_probe, "record": run_record,
+ "history": run_history}[MODE]()
 PY

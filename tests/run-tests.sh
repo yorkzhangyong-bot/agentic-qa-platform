@@ -81,10 +81,18 @@
 #                    changed locator passes. A page object's container and a const scope that the tests only chain
 #                    getByRole on show their element after (❓ for their CSS before); a locator a test counts that
 #                    matched two elements at once is ⚠️ ambiguous, listing them, without a draft or the strict-mode
-#                    error, one an assertion found nothing for says so, and a mismatch still makes the draft. The
+#                    error, one an assertion found nothing for says so, and a mismatch still makes the draft. With the
+#                    record of the green run before the drift (tests/locator-check/record.jsonl, written by `record`
+#                    with an APP_ENV): a CSS rename that keeps the element, a test ID, an XPath and a name whose
+#                    timestamp changed are ✅, a CSS locator healed to a look-alike button is ❌ and makes the draft,
+#                    containers stay ❓, two elements at once match the same two; a record from outside the history,
+#                    older than 30 days or of other tests is ignored, as is a missing one, and the section says why.
+#                    The record keeps role, name and count per locator and test only: no snapshot, no container's
+#                    content, no APP_ENV value, names clipped. probe, record and history modes on their own. The
 #                    probe's hook (scripts/locator-probe/playwright.cjs) runs against a stand-in @playwright/test:
 #                    once per test, actions before and assertions after they run, a container through the locators
-#                    chained on it, two elements at once as a count and snapshots, none without waiting. The same
+#                    chained on it, two elements at once as a count and snapshots, none without waiting; in record
+#                    mode every locator and those it was built on, waiting at most 2 s before an action. The same
 #                    check with a real browser is tests/locator-probe/run.sh (CI).
 #   platform checkout  tests/platform-checkout/check.py reads the workflows a consumer calls and builds each sparse
 #                    checkout of the platform with git, as actions/checkout does. None may use cone mode or hold
@@ -1859,33 +1867,64 @@ triage_check no-failures-file 1 "results/failures.json doesn't exist" - -
 echo
 echo "locator-check.sh"
 locator_fixtures="$root/tests/locator-check"
+locator_secret="sk-fixture-record-7c1d9e"  # an APP_ENV value that tests/locator-check/record.jsonl shows on the page
 locator_case() {  # locator_case <dir> <framework> <healed files, comma-separated> [VAR=value...]: targets, then report
-  local dir="$work/locator-$1" framework="$2" files="$3" base file
+  # The repository has the tests' green commit and, after it, the commit that broke their locators (the base). With
+  # RECORD=green the green run's record (what the probe in record mode noted, tests/locator-check/record.jsonl) is
+  # written first; RECORD=stranger writes it for a commit outside the base's history, RECORD=old 40 days ago and
+  # RECORD=other for another test directory.
+  local dir="$work/locator-$1" framework="$2" files="$3" base green file record="" commit
   local -a healed
   shift 3
   rm -rf "$dir"
-  mkdir -p "$dir/repo" "$dir/check"
+  mkdir -p "$dir/repo" "$dir/check" "$dir/record-run"
   cp -R "$locator_fixtures/base/." "$dir/repo/"
   git -C "$dir/repo" init -q
   git -C "$dir/repo" config core.autocrlf false
   git -C "$dir/repo" add -A
-  git -C "$dir/repo" -c user.email=ci@example.com -c user.name=ci -c commit.gpgsign=false commit -qm base
+  git -C "$dir/repo" -c user.email=ci@example.com -c user.name=ci -c commit.gpgsign=false commit -qm green
+  green="$(git -C "$dir/repo" rev-parse HEAD)"
+  git -C "$dir/repo" -c user.email=ci@example.com -c user.name=ci -c commit.gpgsign=false commit -q --allow-empty \
+    -m "the app renames its classes"
   base="$(git -C "$dir/repo" rev-parse HEAD)"
   IFS=, read -r -a healed <<< "$files"
   for file in "${healed[@]}"; do cp "$locator_fixtures/healed/$file" "$dir/repo/$file"; done
   cp -R "$locator_fixtures/failing" "$dir/check/before"
   cp "$locator_fixtures/after.jsonl" "$dir/check/after.jsonl"  # what the probe would record
   printf 'Body written by the pr-writer.\n' > "$dir/repo/PR_BODY.md"
+  for setting in "$@"; do case "$setting" in RECORD=*) record="${setting#RECORD=}" ;; esac; done
   set +e
+  if [ -n "$record" ]; then
+    cp "$locator_fixtures/record.jsonl" "$dir/record-run/record.jsonl"  # what the probe in record mode would note
+    commit="$green"
+    [ "$record" != stranger ] || commit=0123456789abcdef0123456789abcdef01234567
+    (cd "$dir/repo" && FRAMEWORK="$framework" TEST_DIR="$([ "$record" = other ] && echo e2e || echo tests)" \
+      LOCATOR_CHECK_DIR="$dir/record-run" LOCATOR_RECORD="$dir/record/locator-record.json" COMMIT_SHA="$commit" \
+      APP_ENV=$'# the app\nPAY_KEY='"$locator_secret"$'\nFLAG=on' GITHUB_OUTPUT="$dir/record-outputs" \
+      bash "$root/scripts/locator-check.sh" record) > "$dir/record-log" 2>&1
+    if [ "$record" = old ]; then
+      python3 - "$dir/record/locator-record.json" <<'PY'
+import datetime
+import json
+import sys
+
+record = json.load(open(sys.argv[1], encoding="utf-8"))
+then = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(days=40)
+record["created"] = then.strftime("%Y-%m-%dT%H:%M:%SZ")
+json.dump(record, open(sys.argv[1], "w", encoding="utf-8"))
+PY
+    fi
+  fi
   (cd "$dir/repo" && export FRAMEWORK="$framework" TEST_DIR=tests BASE_SHA="$base" PLATFORM_DIR="$root" \
-      LOCATOR_CHECK_DIR="$dir/check" GITHUB_OUTPUT="$dir/outputs" GITHUB_STEP_SUMMARY="$dir/summary.md" \
+      LOCATOR_CHECK_DIR="$dir/check" LOCATOR_RECORD="$dir/record/locator-record.json" GITHUB_OUTPUT="$dir/outputs" \
+      GITHUB_STEP_SUMMARY="$dir/summary.md" \
     && for setting in "$@"; do export "${setting?}"; done \
     && bash "$root/scripts/locator-check.sh" targets && bash "$root/scripts/locator-check.sh" report) \
     > "$dir/log" 2>&1
   code=$?
   set -e
-  cat "$dir/log" "$dir/repo/PR_BODY.md" "$dir/check/probe-targets.json" "$dir/repo/results/locator-check.json" \
-    > "$dir/all" 2> /dev/null || true
+  cat "$dir/record-log" "$dir/log" "$dir/repo/PR_BODY.md" "$dir/check/probe-targets.json" \
+    "$dir/repo/results/locator-check.json" > "$dir/all" 2> /dev/null || true
 }
 # A mixed heal: a strict-mode fix to the same link, another button, a test ID, a label without a snapshot, and a
 # button that became a link.
@@ -1945,6 +1984,148 @@ check_texts locator-check-reports-several-elements-as-ambiguous "$work/locator-a
 locator_case ambiguous-mismatch playwright tests/e2e/tags.spec.ts,tests/e2e/delete.spec.ts
 check_texts locator-check-mismatch-outranks-ambiguous "$work/locator-ambiguous-mismatch/all" "+status=mismatch" \
   "+draft=true" "+mismatches=1" "+ambiguous=1" "+❌ 1 of 3 changed locators point to an element with a different role"
+# A heal of role and label locators only doesn't mention the record.
+check_texts locator-check-without-opaque-locators-names-no-record "$work/locator-match/all" "-For a test ID, CSS or XPath" \
+  "-would show it"
+# Before for a test ID, CSS or XPath: what the old locator pointed to in the same test of the last green run, from its
+# record. A CSS rename that keeps the element, a test ID, an XPath (written with xpath=, which Playwright drops) and a
+# name whose test data changed between the runs (a timestamp) all match, and the section names the record.
+locator_case record-match playwright \
+  tests/e2e/remove.spec.ts,tests/e2e/login.spec.ts,tests/e2e/save.spec.ts,tests/e2e/order.spec.ts RECORD=green
+record_commit="$(sed -n 's/^key=agentic-qa-locator-record-v1-playwright-tests-//p' "$work/locator-record-match/record-outputs")"
+check_texts locator-check-record-matches-the-same-element "$work/locator-record-match/all" "+status=pass" "+draft=false" \
+  "+record=$record_commit" "+✅ Every changed locator points to an element with the same role and accessible name" \
+  "+- ✅ \`tests/e2e/remove.spec.ts:6\` \`locator('.btn-remove')\` → \`locator('.btn-delete-draft')\`: button \"Remove draft\" → button \"Remove draft\". Same role and accessible name as in the green run." \
+  "+- ✅ \`tests/e2e/login.spec.ts:5\` \`getByTestId('login-btn')\` → \`getByTestId('sign-in-button')\`: button \"Sign in\" → button \"Sign in\". Same role and accessible name as in the green run." \
+  "+- ✅ \`tests/e2e/save.spec.ts:6\` \`locator('xpath=//button[@name=\"save\"]')\` → \`locator('//button[@name=\"save-draft\"]')\`: button \"Save\" → button \"Save\". Same role" \
+  "+- ✅ \`tests/e2e/order.spec.ts:6\` \`locator('.order-no')\` → \`locator('.order-number')\`: paragraph \"Order 1765000000000-3\" → paragraph \"Order 1765999999999-3\". Same role, and the same accessible name as in the green run apart from its numbers, which test data such as a timestamp changes from run to run." \
+  "+For a test ID, CSS or XPath: what it pointed to in the same test of the last green run, from the record of \`${record_commit:0:7}\`, 1 commit back, less than a day old." \
+  "+\"from\": \"record\"" "+\"used\": true" "+\"back\": 1"
+# A CSS locator healed to a look-alike, another button with the same styling, is a mismatch and makes the draft.
+locator_case record-lookalike playwright tests/e2e/archive.spec.ts,tests/e2e/remove.spec.ts RECORD=green
+check_texts locator-check-record-flags-a-look-alike "$work/locator-record-lookalike/all" "+status=mismatch" \
+  "+draft=true" "+mismatches=1" "+❌ 1 of 2 changed locators point to an element with a different role" \
+  "+- ❌ \`tests/e2e/archive.spec.ts:6\` \`locator('.btn-archive')\` → \`locator('.btn-outline')\`: button \"Archive\" → button \"Discard\". The accessible name differs from the green run's." \
+  "+::warning title=Locator check::tests/e2e/archive.spec.ts:6: button \"Archive\" -> button \"Discard\"." \
+  "+- ✅ \`tests/e2e/remove.spec.ts:6\`"
+# Containers have no role or name before or after, so they stay unknown; two elements at once, the same two as in the
+# green run, match; a locator that matched none in either run has nothing to compare.
+locator_case record-containers playwright tests/pages/CartPage.ts,tests/e2e/card.spec.ts,tests/e2e/tags.spec.ts \
+  RECORD=green
+check_texts locator-check-record-leaves-containers-unknown "$work/locator-record-containers/all" "+status=unknown" \
+  "+draft=false" "+mismatches=0" "+ambiguous=0" "+unknown=3" \
+  "+- ❓ \`tests/pages/CartPage.ts:8\` \`locator('.order-box')\` → \`locator('.order-summary')\`: generic (no name) → generic (no name). Before and after are elements without a role or accessible name, such as layout containers, which role and name can't tell apart." \
+  "+- ❓ \`tests/e2e/card.spec.ts:6\` \`locator('.user-card')\` → \`locator('.profile-card')\`: generic (no name) → generic (no name). Before and after" \
+  "+- ✅ \`tests/e2e/tags.spec.ts:7\` \`locator('.tag')\` → \`locator('.tag-chip')\`: 2 elements: listitem \"alpha\" / listitem \"beta\" → 2 elements: listitem \"alpha\" / listitem \"beta\". The new locator matched the same 2 elements at once as the old one in the green run." \
+  "+- ❓ \`tests/e2e/tags.spec.ts:8\` \`locator('nav .tag')\` → \`locator('nav .tag-chip')\`: no element → unknown. Neither the old locator in the green run nor the new one in the verification run matched an element"
+# A record the check may not use leaves the old locator unknown, as without one, and the section says why: none was
+# found, it comes from a commit outside the base's last 50, it is older than 30 days, it is of other tests.
+locator_case record-none playwright tests/e2e/remove.spec.ts
+check_texts locator-check-without-a-record "$work/locator-record-none/all" "+status=unknown" "+draft=false" \
+  "+- ❓ \`tests/e2e/remove.spec.ts:6\` \`locator('.btn-remove')\` → \`locator('.btn-delete-draft')\`: unknown → button \"Remove draft\". The old locator is a CSS selector, which a page snapshot can't show." \
+  "+For a test ID, CSS or XPath, a record of the last green run on this commit's history would show it, but no record of a green run was found." \
+  "+\"used\": false"
+for record in stranger old other; do
+  locator_case "record-$record" playwright tests/e2e/remove.spec.ts "RECORD=$record"
+done
+check_texts locator-check-ignores-a-record-from-another-history "$work/locator-record-stranger/all" "+status=unknown" \
+  "+unknown → button \"Remove draft\". The old locator is a CSS selector, which a page snapshot can't show." \
+  "+but the record found, of \`0123456\`, isn't from this commit or one of its last 49 ancestors." "+\"used\": false"
+check_texts locator-check-ignores-an-old-record "$work/locator-record-old/all" "+status=unknown" \
+  "+unknown → button \"Remove draft\"." "+is 40 days old, more than 30." "-Same role and accessible name"
+check_texts locator-check-ignores-a-record-of-other-tests "$work/locator-record-other/all" "+status=unknown" \
+  "+is of other tests: playwright in e2e." "-Same role and accessible name"
+# The record itself: per locator and test the role, accessible name and count, nothing else from the page (no
+# snapshot, no container's content, no error), no APP_ENV value, names clipped; keyed by the commit.
+if python3 - "$work/locator-record-match/record/locator-record.json" "$work/locator-record-match/record-outputs" \
+    "$record_commit" "$locator_secret" > "$work/record-file.log" 2>&1 <<'PY'
+import json
+import sys
+
+path, outputs, commit, secret = sys.argv[1:]
+text = open(path, encoding="utf-8").read()
+record = json.loads(text)
+problems = []
+outs = dict(line.split("=", 1) for line in open(outputs, encoding="utf-8").read().splitlines() if "=" in line)
+if outs.get("key") != f"agentic-qa-locator-record-v1-playwright-tests-{commit}" or outs.get("file") != path \
+        or outs.get("locators") != "22" or outs.get("tests") != "15":
+    problems.append(f"outputs: {outs}")
+if {key: record.get(key) for key in ("kind", "schema", "framework", "test_dir", "commit")} != {
+        "kind": "agentic-qa-locator-record", "schema": 1, "framework": "playwright", "test_dir": "tests",
+        "commit": commit}:
+    problems.append(f"header: {[record.get(key) for key in ('kind', 'schema', 'framework', 'test_dir', 'commit')]}")
+if ["chromium", "tests/e2e/pay.spec.ts", "pays the order"] not in record["tests"]:
+    problems.append(f"tests: {record['tests']}")
+for word in ("snapshot", "error", secret, "Tester of things", "level=2", "/url"):
+    if word in text:
+        problems.append(f"the record holds {word!r}")
+locators = record["locators"]
+container = locators.get("locator('.order-box')", [])
+if [{k: v for k, v in e.items() if k != "test"} for e in container] != [{"count": 1, "role": "generic", "name": ""}]:
+    problems.append(f"a container: {container}")
+receipt, body, nav = (locators.get(key, []) for key in ("locator('.receipt')", "locator('.article-body')",
+                                                         "locator('nav .tag')"))
+if [e.get("name") for e in receipt] != ["Paid with the key ***"]:
+    problems.append(f"the APP_ENV value: {receipt}")
+if [len(e.get("name", "")) for e in body] != [200]:
+    problems.append(f"a long name isn't clipped: {body}")
+if [e.get("count") for e in nav] != [0]:
+    problems.append(f"none after an assertion: {nav}")
+crowd = locators.get("locator('.tag-list').locator('.tag')", [{}])[0]
+if crowd.get("count") != 2 or crowd.get("elements") != [{"role": "listitem", "name": "alpha"},
+                                                         {"role": "listitem", "name": "beta"}]:
+    problems.append(f"two at once: {crowd}")
+if "locator('.gone')" in locators or not all(isinstance(e.get("count"), int) for v in locators.values() for e in v):
+    problems.append("an entry without an element or count")
+print("\n".join(problems))
+sys.exit(1 if problems else 0)
+PY
+then
+  ok "locator-record-keeps-role-name-and-count-only"
+else
+  bad "locator-record-keeps-role-name-and-count-only" "$(cat "$work/record-file.log")"
+fi
+# The other modes: probe names the probe for Playwright and none for Cypress; record with nothing noted, or for
+# Cypress, writes no record; history lists the base and its ancestors and their cache keys, the nearest by key.
+locator_mode() {  # locator_mode <dir> <mode> [VAR=value...]: run locator-check.sh <mode> in a locator case's repository
+  local dir="$work/locator-$1" mode="$2"
+  shift 2
+  rm -f "$dir/mode-outputs"
+  set +e
+  (cd "$dir/repo" && env FRAMEWORK=playwright TEST_DIR=tests PLATFORM_DIR="$root" LOCATOR_CHECK_DIR="$dir/mode" \
+    LOCATOR_RECORD="$dir/mode/locator-record.json" GITHUB_OUTPUT="$dir/mode-outputs" "$@" \
+    bash "$root/scripts/locator-check.sh" "$mode") > "$dir/mode-log" 2>&1
+  code=$?
+  set -e
+  cat "$dir/mode-log" "$dir/mode-outputs" > "$dir/mode-all" 2> /dev/null || true
+}
+locator_mode record-match probe
+check_texts locator-check-probe-names-the-probe "$work/locator-record-match/mode-all" \
+  "+probe=$root/scripts/locator-probe/playwright.cjs"
+locator_mode record-match probe FRAMEWORK=cypress
+check_texts locator-check-probe-has-none-for-cypress "$work/locator-record-match/mode-all" "+probe=" "-playwright.cjs"
+locator_mode record-match record
+check_texts locator-check-record-without-notes-writes-none "$work/locator-record-match/mode-all" "+file=" "+key=" \
+  "+the probe noted no locator; there is no record." "-locator-record.json"
+locator_mode record-match record FRAMEWORK=cypress
+check_texts locator-check-record-for-cypress-writes-none "$work/locator-record-match/mode-all" "+file=" "+locators=0"
+history_drift="$(git -C "$work/locator-record-match/repo" rev-parse HEAD)"
+git -C "$work/locator-record-match/repo" -c user.email=ci@example.com -c user.name=ci -c commit.gpgsign=false \
+  commit -q --allow-empty -m "a later commit"
+history_base="$(git -C "$work/locator-record-match/repo" rev-parse HEAD)"
+locator_mode record-match history BASE_SHA="$history_base"
+history_prefix=agentic-qa-locator-record-v1-playwright-tests-
+if [ "$code" -eq 0 ] && [ "$(cat "$work/locator-record-match/mode-outputs")" = "key=$history_prefix$history_base
+restore_keys<<LOCATOR_CHECK_EOF
+$history_prefix$history_drift
+$history_prefix$record_commit
+LOCATOR_CHECK_EOF
+prefix=$history_prefix
+commits=$history_base $history_drift $record_commit" ]; then
+  ok "locator-check-history-lists-the-cache-keys"
+else
+  bad "locator-check-history-lists-the-cache-keys" "exit $code"$'\n'"$(cat "$work/locator-record-match/mode-all")"
+fi
 # The probe's hook, without Playwright: a stand-in @playwright/test shaped like the real one, whose export is the test
 # function with every export also a property of it, and whose locators print as Playwright's do (a locator chained on
 # another: the other's text, a dot and its own part). The test files get a test whose page fixture records a target
@@ -1971,9 +2152,10 @@ class Locator {
     return this.item[1] < all.length ? [all[this.item[1]]] : [];
   }
   async count() { return this.matches().length; }
-  async ariaSnapshot() {
+  async ariaSnapshot(options) {
     const found = this.matches();
     Locator.snapshots.push(this.selector);
+    Locator.timeouts.push(options && options.timeout);
     if (found.length > 1)
       throw new Error(`locator.ariaSnapshot: Error: strict mode violation: ${this.selector} resolved to ${found.length} elements:\n    1) <li>`);
     if (!found.length)
@@ -1994,6 +2176,7 @@ class Locator {
 }
 Locator.page = {};
 Locator.snapshots = [];
+Locator.timeouts = [];
 function makeTest(fixtures) {
   const test = () => {};
   test.fixtures = fixtures;
@@ -2073,6 +2256,63 @@ async function inTest(title, body) {
 JS
 printf '%s\n' "[\"getByRole('button', { name: 'Cancel' })\", \"locator('.panel')\", \"locator('.chip')\"]" \
   > "$work/probe/targets.json"
+# Record mode (LOCATOR_PROBE_MODE=record, no targets): every locator a test uses and every locator it was built on,
+# once per test, with the project and without target or via; nothing for an element that isn't there before an
+# action, after a wait of at most 2 s, but the element once a later use finds it; none after an assertion.
+cat > "$work/probe/record.js" <<'JS'
+const assert = require('assert');
+const fs = require('fs');
+const pw = require('@playwright/test');
+assert.ok(pw.test.fixtures && pw.test.fixtures.page, 'record mode: test has no page fixture');
+const { Locator } = pw;
+const page = { locator: selector => new Locator(`locator('${selector}')`) };
+const CHIPS = ['- listitem: alpha', '- listitem: beta'];
+const PANEL = '- heading "Order" [level=2]\n- button "Pay now"';
+const TAGS = '- list:\n  - listitem: alpha\n  - listitem: beta';
+Locator.page = {
+  "locator('.panel')": [PANEL],
+  "locator('.panel').getByRole('button', { name: 'Pay now' })": ['- button "Pay now"'],
+  "locator('.tags')": [TAGS],
+  "locator('.tags').locator('.chip')": CHIPS,
+};
+async function inTest(title, body) {
+  await pw.test.fixtures.page({ page }, async () => {},
+    { titlePath: ['x.spec.ts', title], file: '/x.spec.ts', project: { name: 'chromium' } });
+  await body();
+}
+(async () => {
+  await inTest('pays', async () => {
+    const pay = page.locator('.panel').getByRole('button', { name: 'Pay now' });
+    await pay.click();
+    await pay.click();
+    Locator.timeouts.length = 0;
+    await page.locator('.later').click();
+    assert.deepStrictEqual(Locator.timeouts, [2000], 'before an action, record mode waits 2 s at most');
+    Locator.page["locator('.later')"] = ['- button "Later"'];
+    await page.locator('.later').click();
+    await page.locator('.tags').locator('.chip')._expect('to.have.count', { expectedNumber: 2 });
+    await page.locator('.none')._expect('to.have.count', { expectedNumber: 0 });
+    await new Locator("getByRole('link', { name: 'Home' })").isVisible();
+  });
+  await inTest('pays again', async () => {
+    await page.locator('.panel').getByRole('button', { name: 'Pay now' }).click();
+  });
+  const records = fs.readFileSync(process.env.LOCATOR_PROBE_OUT, 'utf8').trim().split('\n').map(line => JSON.parse(line));
+  assert.ok(records.every(record => record.file === '/x.spec.ts'), 'each record names the test file');
+  const pays = "locator('.panel').getByRole('button', { name: 'Pay now' })";
+  assert.deepStrictEqual(records.map(({ file, ...record }) => record), [
+    { locator: pays, test: 'pays', project: 'chromium', snapshot: '- button "Pay now"' },
+    { locator: "locator('.panel')", test: 'pays', project: 'chromium', snapshot: PANEL },
+    { locator: "locator('.later')", test: 'pays', project: 'chromium', snapshot: '- button "Later"' },
+    { locator: "locator('.tags').locator('.chip')", test: 'pays', project: 'chromium', count: 2, snapshots: CHIPS },
+    { locator: "locator('.tags')", test: 'pays', project: 'chromium', snapshot: '- list:' },  // its own line only
+    { locator: "locator('.none')", test: 'pays', project: 'chromium', count: 0 },
+    { locator: pays, test: 'pays again', project: 'chromium', snapshot: '- button "Pay now"' },
+    { locator: "locator('.panel')", test: 'pays again', project: 'chromium', snapshot: PANEL },
+  ]);
+  console.log('record ok');
+})().catch(error => { console.error(error); process.exit(1); });
+JS
 probe_preload="$root/scripts/locator-probe/playwright.cjs"
 if command -v cygpath > /dev/null 2>&1; then  # Git Bash doesn't convert paths inside NODE_OPTIONS for Windows node
   probe_preload="$(cygpath -m "$probe_preload")"
@@ -2083,11 +2323,19 @@ if command -v node > /dev/null 2>&1; then
     && NODE_OPTIONS="--require $probe_preload" LOCATOR_PROBE_TARGETS=targets.json LOCATOR_PROBE_OUT=out.jsonl \
     node run.js) > "$work/probe.log" 2>&1
   code=$?
+  (cd "$work/probe" && NODE_OPTIONS="--require $probe_preload" LOCATOR_PROBE_MODE=record \
+    LOCATOR_PROBE_OUT=record.jsonl node record.js) > "$work/probe-record.log" 2>&1
+  record_code=$?
   set -e
   if [ "$code" -eq 0 ] && grep -qx "probe ok" "$work/probe.log"; then
     ok "locator-probe-hooks-the-test-fixture"
   else
     bad "locator-probe-hooks-the-test-fixture" "$(cat "$work/probe.log")"
+  fi
+  if [ "$record_code" -eq 0 ] && grep -qx "record ok" "$work/probe-record.log"; then
+    ok "locator-probe-records-every-locator-in-record-mode"
+  else
+    bad "locator-probe-records-every-locator-in-record-mode" "$(cat "$work/probe-record.log")"
   fi
 else
   echo "  skip  locator-probe-hooks-the-test-fixture (node is not installed)"

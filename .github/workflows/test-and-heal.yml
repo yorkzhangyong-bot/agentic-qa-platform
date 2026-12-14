@@ -319,18 +319,36 @@ jobs:
           APP_READY_TIMEOUT: ${{ inputs.app_ready_timeout }}
         run: bash .agentic-qa/scripts/app-server.sh start
 
+      # The locator check's record (Playwright): the test run below preloads the probe in record mode, which notes the
+      # role, accessible name and count of every locator the tests use. It only reads the page, and waits at most 2 s
+      # before an action whose element isn't there yet. Only a green run keeps the record (the steps at the end).
+      - name: Prepare the locator record
+        id: record_probe
+        continue-on-error: true   # the record is extra; the test run goes ahead without it
+        env:
+          FRAMEWORK: ${{ inputs.framework }}
+          PLATFORM_DIR: .agentic-qa
+          LOCATOR_CHECK_DIR: ${{ runner.temp }}/locator-check
+        run: bash .agentic-qa/scripts/locator-check.sh probe
+
       - name: Run tests
         id: run
         continue-on-error: true
         env:
           RUN_CMD: ${{ needs.config.outputs.run }}
           FRAMEWORK_ENV: ${{ needs.config.outputs.env }}
+          LOCATOR_PROBE: ${{ steps.record_probe.outputs.probe }}
+          LOCATOR_PROBE_OUT: ${{ runner.temp }}/locator-check/record.jsonl
         run: |
           mkdir -p results
           env_json="${FRAMEWORK_ENV:-}"
           [ -n "$env_json" ] || env_json='{}'
           eval "$(jq -r 'to_entries[] | "export \(.key)=\(.value | tostring | @sh)"' <<< "$env_json")"
           if [ -n "$APP_URL" ]; then export BASE_URL="$APP_URL" CYPRESS_BASE_URL="$APP_URL"; fi
+          # The locator check's probe in record mode: read-only, it notes what each locator the tests use points to.
+          if [ -n "$LOCATOR_PROBE" ]; then
+            export NODE_OPTIONS="${NODE_OPTIONS:+$NODE_OPTIONS }--require $LOCATOR_PROBE" LOCATOR_PROBE_MODE=record
+          fi
           echo "+ $RUN_CMD"
           bash -c "$RUN_CMD"
 
@@ -375,6 +393,40 @@ jobs:
           path: ${{ runner.temp }}/test-results/
           if-no-files-found: warn
           retention-days: 14
+
+      # A green run keeps its locator record, keyed by the commit: per locator and test the role, accessible name and
+      # count, nothing else from the page and no APP_ENV value. The artifact is for people; a later heal job reads the
+      # copy in the Actions cache, because another run's artifacts would need actions: read from every caller. The
+      # heal job uses a record for 30 days, as long as the artifact is kept (scripts/locator-check.sh).
+      - name: Write the locator record (green run)
+        id: record
+        if: steps.run.outcome == 'success' && steps.record_probe.outputs.probe != ''
+        continue-on-error: true
+        env:
+          FRAMEWORK: ${{ inputs.framework }}
+          COMMIT_SHA: ${{ steps.sha.outputs.sha }}
+          APP_ENV: ${{ secrets.APP_ENV }}   # only to leave its values out of the record
+          LOCATOR_CHECK_DIR: ${{ runner.temp }}/locator-check
+          LOCATOR_RECORD: ${{ runner.temp }}/agentic-qa-locator-record/locator-record.json
+        run: bash .agentic-qa/scripts/locator-check.sh record
+
+      - name: Upload the locator record
+        if: steps.record.outputs.file != ''
+        continue-on-error: true
+        uses: actions/upload-artifact@v7
+        with:
+          name: locator-record-${{ steps.sha.outputs.sha }}
+          path: ${{ runner.temp }}/agentic-qa-locator-record/
+          if-no-files-found: ignore
+          retention-days: 30
+
+      - name: Keep the locator record for later heal jobs
+        if: steps.record.outputs.file != ''
+        continue-on-error: true
+        uses: actions/cache/save@v6
+        with:
+          path: ${{ runner.temp }}/agentic-qa-locator-record
+          key: ${{ steps.record.outputs.key }}
 
   triage:
     name: Triage
@@ -818,6 +870,13 @@ jobs:
           echo "BASE_SHA=$(git rev-parse HEAD)" >> "$GITHUB_ENV"
           echo "PLATFORM_SHA=$(git -C "$PLATFORM_DIR" rev-parse HEAD)" >> "$GITHUB_ENV"
 
+      # Locator check: the commits whose green run's record may stand in for "before" (the tested commit and its last
+      # 49 ancestors) and their cache keys, kept as this step's outputs, out of the agents' reach.
+      - name: List the commits for the locator record
+        id: record_keys
+        continue-on-error: true   # without them the check uses no record
+        run: bash "$PLATFORM_DIR/scripts/locator-check.sh" history
+
       # The app for the healer, when the caller sets app_start_command: without APP_ENV, as the agents' own runs
       # always are (an agent of the same user could read a running process's environment). app_reset_command runs
       # before it, as a workflow step. Stopped again before the verification run, which gets a start of its own.
@@ -1035,12 +1094,44 @@ jobs:
           name: triage
           path: ${{ runner.temp }}/locator-check/before/results
 
+      # "Before" for a test ID, CSS or XPath, which a page snapshot can't show: the record of the nearest green run on
+      # the tested commit's history, from the Actions cache (a test job saves it). First the tested commit and its 9
+      # nearest ancestors by key, then the newest record this run can restore; the check takes it only if it comes
+      # from one of the commits listed before the agents ran and is at most 30 days old. Restored after the agents,
+      # into a folder emptied first, so no agent can put a record there.
+      - name: Empty the folder for the locator record
+        if: steps.changes.outputs.changed == 'true' && steps.locators.outputs.supported == 'true'
+        run: rm -rf "$RUNNER_TEMP/agentic-qa-locator-record"
+
+      - name: Restore the locator record of the nearest green run
+        id: record_near
+        if: steps.changes.outputs.changed == 'true' && steps.locators.outputs.supported == 'true'
+        continue-on-error: true
+        uses: actions/cache/restore@v6
+        with:
+          path: ${{ runner.temp }}/agentic-qa-locator-record
+          key: ${{ steps.record_keys.outputs.key }}
+          restore-keys: ${{ steps.record_keys.outputs.restore_keys }}
+
+      - name: Restore the newest locator record
+        if: >-
+          steps.changes.outputs.changed == 'true' && steps.locators.outputs.supported == 'true' &&
+          steps.record_near.outputs.cache-matched-key == ''
+        continue-on-error: true
+        uses: actions/cache/restore@v6
+        with:
+          path: ${{ runner.temp }}/agentic-qa-locator-record
+          key: ${{ steps.record_keys.outputs.prefix }}newest
+          restore-keys: ${{ steps.record_keys.outputs.prefix }}
+
       - name: Locator check
         id: locator_check
         if: steps.changes.outputs.changed == 'true'
         env:
           LOCATOR_CHECK_DIR: ${{ runner.temp }}/locator-check
           LOCATOR_RENAMES: ${{ inputs.locator_renames }}
+          LOCATOR_RECORD: ${{ runner.temp }}/agentic-qa-locator-record/locator-record.json
+          LOCATOR_RECORD_COMMITS: ${{ steps.record_keys.outputs.commits }}
         run: bash "$PLATFORM_DIR/scripts/locator-check.sh" report
 
       - name: Restore platform-staged files
