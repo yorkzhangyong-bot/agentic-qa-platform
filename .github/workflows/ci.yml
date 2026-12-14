@@ -7,7 +7,8 @@ name: ci
 # sparse platform checkout and check-platform-checkout.sh, report-defects.sh, load-app-env.sh, the triage eval with a
 # stub engine, and the agent permissions on the real Claude Code and OpenCode, driven by a fake model), the
 # locator check end to end with a real Playwright and Chromium, and Playwright's own healer agent (healer: playwright)
-# as its real init-agents writes it, with its test MCP server running the healer's loop headless.
+# and planner and generator (generator: playwright) as its real init-agents writes them, with its test MCP server
+# running the healer's loop and the planner's and generator's tools headless.
 # No step calls a model API; the real triage eval is the manual eval-triage.yml.
 
 on:

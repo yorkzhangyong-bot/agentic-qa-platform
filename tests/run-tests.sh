@@ -34,13 +34,32 @@
 #                    map as deny rules that allow only its listed MCP tools, and the provenance (version, command,
 #                    hashes, changes). A failed init-agents, a missing healer, a healer tool of another server, no
 #                    Playwright in the project, another framework and an unknown HEALER fail and stage nothing.
+#                    GENERATOR, with the same stand-in: GENERATOR=platform stages exactly what the default does, the
+#                    platform's planner and generator; with GENERATOR=playwright, for each engine, Playwright's planner
+#                    and generator in their place (whose prompts no staged agent holds), the planner without
+#                    browser_run_code_unsafe, and none of the platform's rules for them: on opencode AGENTS.md is
+#                    empty and the platform's agents end with AGENT-RULES.md; and the provenance. A missing generator,
+#                    a planner tool of another server, another framework, no Playwright in the project and an unknown
+#                    GENERATOR fail and stage nothing. HEALER and GENERATOR together: one init-agents run, the rules
+#                    for Playwright's healer only.
 #   run-agent.sh     With stub `claude` / `opencode` executables, the expected command lines must be built, and a
 #                    missing EXPECTED_OUTPUT must fail the run. Playwright's healer gets its listed MCP tools by name
 #                    and .mcp.json, only with MCP_SERVER=playwright-test; the platform's healer isn't there to run.
+#                    Playwright's planner and generator too, without AGENT-RULES.md (AGENT_RULES=none), which on
+#                    opencode needs an empty AGENTS.md; an unknown AGENT_RULES fails.
 #   healer input     test-and-heal.yml: healer defaults to platform and is checked first; the heal step runs the
 #                    platform's healer with the framework's MCP server and its task unchanged unless healer is
 #                    playwright; the staging step keeps the provenance for results/provenance.json; triage, the defect
 #                    reports and the verdict don't depend on the healer.
+#   generator input  generate-tests.yml: generator defaults to platform and is checked first; the planner and generator
+#                    steps run the platform's agents with their tasks unchanged unless generator is playwright, which
+#                    runs Playwright's without the rules, with a task that names no platform convention; around them,
+#                    with generator playwright only, playwright-agent-files.sh record and check; the provenance goes to
+#                    results/provenance.json; no other step, and nothing in test-and-heal.yml, depends on it.
+#   playwright-agent-files.sh  A seed test the agents' tools created is removed, one the project had stays (tracked or
+#                    not); changes outside the test directory since `record` fail the check (a plan in specs/, a
+#                    changed README, a deleted file, a file changed again), files in results/ and changes from before
+#                    don't; check without record, and a wrong mode, are usage errors.
 #   check-triage.sh  A triage.json that classifies every failure must pass, and one that classifies some of them
 #                    must pass with a warning. Nothing to triage, a missing failures.json, a missing, empty or broken
 #                    triage.json, one without an "items" array, and one that classifies none of the failures must
@@ -128,7 +147,11 @@
 #                    init-agents and a stand-in test MCP server the engine starts as staged) may run the MCP tools it
 #                    lists (test_run, browser_snapshot), isn't offered the ones it doesn't (browser_run_code_unsafe,
 #                    browser_navigate) nor a shell, may write results/ and tests, and is refused /proc on both engines,
-#                    application source and paths outside the workspace on OpenCode. Skipped when an engine isn't
+#                    application source and paths outside the workspace on OpenCode. Playwright's planner and generator
+#                    (GENERATOR=playwright) may run their own MCP tools, aren't offered browser_run_code_unsafe, test_run,
+#                    a shell or a write tool, are refused /proc, and get Playwright's prompt without AGENT-RULES.md or
+#                    the platform's planner or generator prompt, while a platform agent gets the rules (the fake model
+#                    reports which texts each request holds). Skipped when an engine isn't
 #                    installed, unless REQUIRE_ENGINES=1 (as in CI). The stage-agents.sh checks also cover the
 #                    permission files: no allow in an OpenCode agent file, the metacharacter denies after every allow
 #                    rule, the same denies for Claude Code, and external_directory denied in OpenCode.
@@ -683,11 +706,12 @@ echo
 echo "stage-agents.sh, HEALER (Playwright's healer agent, from the stand-in tests/playwright-healer/fake_playwright.py)"
 mkdir -p "$work/tmp"
 pw_stage() {  # pw_stage <name> <engine> [VAR=value...]: stage-agents.sh in a fresh repository with the stand-in
-  # Playwright CLI (none with pw_cli=0); sets $code, and $pw_repo, $work/pw-<name>.{log,calls,provenance.json}
+  # Playwright CLI (none with pw_cli=0); sets $code, and $pw_repo, $work/pw-<name>.{log,calls,provenance.json} and
+  # $work/pw-<name>.generator.json (GENERATOR_PROVENANCE)
   local name="$1" engine="$2"
   shift 2
   pw_repo="$work/pw-$name"
-  rm -rf "$pw_repo" "$work/pw-$name.calls" "$work/pw-$name.provenance.json"
+  rm -rf "$pw_repo" "$work/pw-$name.calls" "$work/pw-$name.provenance.json" "$work/pw-$name.generator.json"
   mkdir -p "$pw_repo"
   git -C "$pw_repo" init -q
   if [ "${pw_cli:-1}" = 1 ]; then
@@ -699,7 +723,8 @@ pw_stage() {  # pw_stage <name> <engine> [VAR=value...]: stage-agents.sh in a fr
   set +e
   (cd "$pw_repo" && env ENGINE="$engine" FRAMEWORK=playwright PLATFORM_DIR="$root" TEST_DIR=e2e \
     PLAYWRIGHT_MCP_VERSION=9.9.9 OPENCODE_MODEL=openrouter/test-model SKIP_MCP_WARMUP=1 TMPDIR="$work/tmp" \
-    FAKE_PLAYWRIGHT_LOG="$work/pw-$name.calls" HEALER_PROVENANCE="$work/pw-$name.provenance.json" "$@" \
+    FAKE_PLAYWRIGHT_LOG="$work/pw-$name.calls" HEALER_PROVENANCE="$work/pw-$name.provenance.json" \
+    GENERATOR_PROVENANCE="$work/pw-$name.generator.json" "$@" \
     bash "$root/scripts/stage-agents.sh" > "$work/pw-$name.log" 2>&1)
   code=$?
   set -e
@@ -894,6 +919,241 @@ else
 fi
 
 echo
+echo "stage-agents.sh, GENERATOR (Playwright's planner and generator, from the same stand-in)"
+gen_check() {  # gen_check <name> <engine> <generator>: the staged repository $work/pw-<name>, checked in Python
+  if python3 - "$root" "$work" "$1" "$2" "$3" > "$work/gen-check.log" 2>&1 <<'PY'
+import hashlib
+import json
+import pathlib
+import subprocess
+import sys
+
+root, work, name, engine, generator = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2]), *sys.argv[3:6]
+repo = work / f"pw-{name}"
+problems = []
+PLANNER_MCP = ["browser_click", "browser_close", "browser_console_messages", "browser_drag", "browser_evaluate",
+               "browser_file_upload", "browser_handle_dialog", "browser_hover", "browser_navigate",
+               "browser_navigate_back", "browser_network_request", "browser_network_requests", "browser_press_key",
+               "browser_run_code_unsafe", "browser_select_option", "browser_snapshot", "browser_take_screenshot",
+               "browser_type", "browser_wait_for", "planner_setup_page", "planner_save_plan"]
+GENERATOR_MCP = ["browser_click", "browser_drag", "browser_evaluate", "browser_file_upload", "browser_handle_dialog",
+                 "browser_hover", "browser_navigate", "browser_press_key", "browser_select_option", "browser_snapshot",
+                 "browser_type", "browser_verify_element_visible", "browser_verify_list_visible",
+                 "browser_verify_text_visible", "browser_verify_value", "browser_wait_for", "generator_read_log",
+                 "generator_setup_page", "generator_write_test"]
+UNSAFE = "browser_run_code_unsafe"
+
+
+def expect(condition, message):
+    if not condition:
+        problems.append(message)
+
+
+def read(path):
+    return pathlib.Path(path).read_text(encoding="utf-8")
+
+
+def sha(path):
+    return hashlib.sha256(pathlib.Path(path).read_bytes()).hexdigest()
+
+
+def first_line(path):  # the first line of an agent's prompt: a text only that prompt holds
+    return read(path).split("\n---\n", 1)[1].strip().splitlines()[0]
+
+
+calls_file = work / f"pw-{name}.calls"
+calls = [json.loads(line) for line in read(calls_file).splitlines()] if calls_file.exists() else []
+inits = [call for call in calls if call["args"][:1] == ["init-agents"]]
+provenance = json.loads(read(work / f"pw-{name}.generator.json"))
+rules = read(root / "AGENT-RULES.md")
+own = {role: root / "agents" / "playwright" / f"{role}.md" for role in ("planner", "generator")}
+own_markers = {role: first_line(path) for role, path in own.items()}
+agent_dir = repo / (".claude/agents" if engine == "claude" else ".opencode/agents")
+staged = sorted(agent_dir.glob("*.md"))
+names = {p.name for p in staged}
+others = sorted((root / "agents" / "common").glob("*.md")) + [root / "agents" / "playwright" / "healer.md"]
+if generator == "playwright":
+    expected = work / f"pw-expected-{engine}"   # what the stand-in init-agents writes for this loop
+    expected.mkdir(exist_ok=True)
+    subprocess.run([sys.executable, str(root / "tests/playwright-healer/fake_playwright.py"), "init-agents",
+                    f"--loop={engine}"], cwd=expected, check=True, capture_output=True)
+    # init-agents ran once, with the engine's loop, in a temporary folder outside the repository, gone afterwards.
+    expect(len(inits) == 1 and inits[0]["args"] == ["init-agents", f"--loop={engine}"], f"init-agents calls: {inits}")
+    folder = pathlib.Path(inits[0]["cwd"]).resolve() if inits else repo
+    expect(repo.resolve() not in (folder, *folder.parents) and not folder.exists(),
+           f"init-agents ran in {folder}, inside the repository or left behind")
+    leaked = [p for p in ("seed.spec.ts", "specs", "tests/seed.spec.ts", "e2e/seed.spec.ts") if (repo / p).exists()]
+    expect(not leaked, f"init-agents' files reached the repository: {leaked}")
+    # Playwright's planner and generator in place of the platform's, and the platform's other agents as usual.
+    expect(names == {src.name for src in others} | {"playwright-test-planner.md", "playwright-test-generator.md"},
+           f"staged agents: {sorted(names)}")
+    tools = {"planner": [t for t in PLANNER_MCP if t != UNSAFE], "generator": GENERATOR_MCP}
+    files = {}
+    for role in ("planner", "generator"):
+        path = agent_dir / f"playwright-test-{role}.md"
+        if engine == "claude":
+            generated = read(expected / f".claude/agents/playwright-test-{role}.md")
+            want = generated.replace("model: sonnet\n", "")
+            if role == "planner":   # browser_run_code_unsafe out of its tools line
+                want = want.replace(f", mcp__playwright-test__{UNSAFE}", "")
+            expect(read(path) == want, f"the staged {role} is not Playwright's file without its model line"
+                   + (" and browser_run_code_unsafe" if role == "planner" else "") + ":\n" + read(path))
+            expect(f"/.claude/agents/playwright-test-{role}.md" in read(repo / ".git/info/exclude").splitlines(),
+                   f".git/info/exclude is missing the staged {role}")
+            files[f".claude/agents/playwright-test-{role}.md"] = sha(expected / f".claude/agents/playwright-test-{role}.md")
+            want_tools = [f"mcp__playwright-test__{tool}" for tool in tools[role]]
+        else:
+            head, _, body = read(path)[4:].partition("\n---\n\n")
+            expect(body == read(expected / f".opencode/prompts/playwright-test-{role}.md"),
+                   f"the staged {role}'s body is not Playwright's prompt alone (no rules appended)")
+            lines = head.splitlines()
+            expect(lines[:4] == [f'description: "Stand-in for Playwright\'s playwright-test-{role}"', "mode: all",
+                                 'model: "openrouter/test-model"', "permission:"], f"{role} front matter: {lines[:4]}")
+            # Its tools map as rules: no edit or write tool and no shell, webfetch denied, every tool of its MCP server
+            # denied and the listed ones allowed again, but browser_run_code_unsafe.
+            got = [line.strip() for line in lines[4:]]
+            expect(got == ['"edit": deny', '"bash": deny', '"webfetch": deny', '"playwright-test_*": deny']
+                   + [f'"playwright-test_{tool}": allow' for tool in sorted(tools[role])],
+                   f"{role} permission rules: {got}")
+            files[f".opencode/prompts/playwright-test-{role}.md"] = sha(expected / f".opencode/prompts/playwright-test-{role}.md")
+            want_tools = [f"playwright-test_{tool}" for tool in sorted(tools[role])]
+        record = (provenance.get("agents") or {}).get(role) or {}
+        expect(record.get("agent") == f"playwright-test-{role}" and record.get("sha256") == sha(path)
+               and record.get("tools") == want_tools, f"provenance of the {role}: {record}")
+        withheld = [UNSAFE] if role == "planner" else []
+        expect(record.get("withheld") == withheld
+               and any("withheld browser_run_code_unsafe" in c for c in record.get("changes", [])) == bool(withheld),
+               f"provenance of the {role}: withheld {record.get('withheld')}, changes {record.get('changes')}")
+    files[".mcp.json" if engine == "claude" else "opencode.json"] = sha(expected / (".mcp.json" if engine == "claude"
+                                                                                   else "opencode.json"))
+    if engine == "claude":
+        mcp = json.loads(read(repo / ".mcp.json"))
+        want = json.loads(read(expected / ".mcp.json"))["mcpServers"]["playwright-test"]
+        expect(mcp == {"mcpServers": {"playwright-test": want}}, f".mcp.json is not Playwright's server alone: {mcp}")
+        for src in others:
+            expect(read(agent_dir / src.name) == read(src), f"{src.name} is not a copy of the platform agent")
+    else:
+        # No rules for every agent: AGENTS.md is empty, and the platform's agents have them at the end of their prompt.
+        expect(read(repo / "AGENTS.md") == "", "AGENTS.md must be empty, so Playwright's agents get no rules")
+        for src in others:
+            body = read(agent_dir / src.name).split("\n---\n\n", 1)[1]
+            want = read(src).split("\n---\n", 1)[1].lstrip("\n").rstrip("\n") + "\n\n" + rules
+            expect(body == want, f"{src.name}: its prompt must end with AGENT-RULES.md")
+            head = read(agent_dir / src.name).split("\n---\n", 1)[0]
+            expect('"playwright-test_*": deny' in head and "allow" not in head,
+                   f"{src.name} must deny Playwright's MCP tools and allow nothing")
+        config = json.loads(read(repo / "opencode.json"))
+        want = json.loads(read(expected / "opencode.json"))["mcp"]["playwright-test"]
+        expect(config["mcp"] == {"playwright-test": want}, f"opencode.json mcp: {config['mcp']}")
+        shared = json.loads(read(root / "settings" / "opencode-permissions.json").replace("{TEST_DIR}", "e2e"))
+        expect(config["permission"] == shared["permission"], "opencode.json's permission rules differ from the platform's")
+    pw = provenance.get("playwright") or {}
+    expect(provenance.get("generator") == "playwright" and provenance.get("engine") == engine
+           and provenance.get("rules") == "none", f"provenance: {provenance}")
+    expect(pw.get("version") == "1.65.0" and pw.get("command") == f"playwright init-agents --loop={engine}"
+           and pw.get("files") == files, f"provenance: {pw}")
+    expect("Playwright 1.65.0" in provenance.get("summary", "") and "without the platform's rules" in provenance.get(
+        "summary", ""), f"summary: {provenance.get('summary')}")
+    # Neither the platform's planner nor its generator prompt reached a staged agent.
+    for path in staged:
+        for role, marker in own_markers.items():
+            expect(marker not in read(path), f"{path.name} holds the platform {role}'s prompt")
+else:
+    # The platform's planner and generator, exactly as before: Playwright was never called, and the MCP config holds
+    # the framework's browser server alone.
+    expect(not calls, f"the project's Playwright was called: {calls}")
+    expect({"planner.md", "generator.md"} <= names and not any(n.startswith("playwright-test-") for n in names),
+           f"staged agents: {sorted(names)}")
+    servers = (json.loads(read(repo / ".mcp.json"))["mcpServers"] if engine == "claude"
+               else json.loads(read(repo / "opencode.json"))["mcp"])
+    expect(list(servers) == ["browser"], f"MCP servers: {list(servers)}")
+    for role, marker in own_markers.items():
+        expect(marker in read(agent_dir / f"{role}.md"), f"the staged {role}.md doesn't hold the platform's prompt")
+        record = (provenance.get("agents") or {}).get(role) or {}
+        expect(record.get("agent") == role and record.get("source") == f"agents/playwright/{role}.md"
+               and record.get("source_sha256") == sha(own[role]) and record.get("sha256") == sha(agent_dir / f"{role}.md"),
+               f"provenance of the {role}: {record}")
+    expect(provenance.get("generator") == "platform" and provenance.get("rules") == "AGENT-RULES.md"
+           and "playwright" not in provenance, f"provenance: {provenance}")
+    if engine == "opencode":
+        expect(read(repo / "AGENTS.md") == rules, "AGENTS.md is not a copy of AGENT-RULES.md")
+print("\n".join(problems))
+sys.exit(1 if problems else 0)
+PY
+  then
+    ok "$1"
+  else
+    bad "$1" "$(cat "$work/gen-check.log")"$'\n'"$(cat "$work/pw-$1.log")"
+  fi
+}
+for engine in claude opencode; do
+  pw_stage "gen-platform-$engine" "$engine" GENERATOR=platform
+  gen_check "gen-platform-$engine" "$engine" platform
+  if [ "$code" -eq 0 ] && diff -r -x .git "$work/pw-default-$engine" "$pw_repo" > "$work/pw-diff.log" \
+      && diff "$work/pw-default-$engine/.git/info/exclude" "$pw_repo/.git/info/exclude" >> "$work/pw-diff.log" \
+      && diff "$work/pw-default-$engine.generator.json" "$work/pw-gen-platform-$engine.generator.json" >> "$work/pw-diff.log"; then
+    ok "generator-platform-stages-the-same-as-the-default-$engine"
+  else
+    bad "generator-platform-stages-the-same-as-the-default-$engine" "exit $code"$'\n'"$(cat "$work/pw-diff.log" "$work/pw-gen-platform-$engine.log")"
+  fi
+  pw_stage "gen-playwright-$engine" "$engine" GENERATOR=playwright
+  gen_check "gen-playwright-$engine" "$engine" playwright
+  pw_stage "no-generator-$engine" "$engine" GENERATOR=playwright FAKE_PLAYWRIGHT_BREAK=no-generator
+  if [ "$engine" = claude ]; then
+    pw_fail "no-generator-$engine" 1 "wrote no .claude/agents/playwright-test-generator.md"
+  else
+    pw_fail "no-generator-$engine" 1 "wrote no agent playwright-test-generator in opencode.json"
+  fi
+  pw_stage "other-server-planner-$engine" "$engine" GENERATOR=playwright FAKE_PLAYWRIGHT_BREAK=other-server-planner
+  if [ "$engine" = claude ]; then
+    pw_fail "other-server-planner-$engine" 1 "wrote a planner with MCP tools of other servers than playwright-test: mcp__browser__browser_navigate"
+  else
+    pw_fail "other-server-planner-$engine" 1 "wrote a planner tool the platform can't turn into an OpenCode permission: 'browser*browser_navigate'"
+  fi
+done
+pw_stage generator-playwright-needs-framework-playwright claude GENERATOR=playwright FRAMEWORK=cypress
+pw_fail generator-playwright-needs-framework-playwright 2 "GENERATOR=playwright stages Playwright's own planner and generator agents, so FRAMEWORK must be playwright, not 'cypress'"
+pw_cli=0 pw_stage generator-without-project-playwright claude GENERATOR=playwright
+pw_fail generator-without-project-playwright 2 "GENERATOR=playwright needs the project's Playwright"
+pw_stage unknown-generator claude GENERATOR=copilot
+pw_fail unknown-generator 2 "unknown GENERATOR 'copilot' (expected platform or playwright)"
+# Both at once (no workflow sets both): Playwright's three agents in place of the platform's, one init-agents run,
+# and on opencode the rules still for Playwright's healer, at the end of its prompt, but not for the planner and
+# generator.
+pw_stage healer-and-generator-playwright opencode HEALER=playwright GENERATOR=playwright
+if [ "$code" -eq 0 ] && python3 - "$pw_repo" "$root/AGENT-RULES.md" "$work/pw-healer-and-generator-playwright.calls" \
+    > "$work/pw-both.log" 2>&1 <<'PY'
+import json
+import pathlib
+import sys
+
+repo, rules, calls = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2]).read_text(encoding="utf-8"), sys.argv[3]
+agents = repo / ".opencode/agents"
+names = sorted(p.name for p in agents.glob("*.md"))
+problems = []
+if names != ["defect-reporter.md", "playwright-test-generator.md", "playwright-test-healer.md",
+             "playwright-test-planner.md", "pr-writer.md", "triage.md"]:
+    problems.append(f"staged agents: {names}")
+if not (agents / "playwright-test-healer.md").read_text(encoding="utf-8").endswith(rules):
+    problems.append("Playwright's healer must still get AGENT-RULES.md")
+for name in ("playwright-test-planner.md", "playwright-test-generator.md"):
+    if "Agentic QA Platform: shared agent rules" in (agents / name).read_text(encoding="utf-8"):
+        problems.append(f"{name} got AGENT-RULES.md")
+if (repo / "AGENTS.md").read_text(encoding="utf-8"):
+    problems.append("AGENTS.md isn't empty")
+inits = [line for line in open(calls, encoding="utf-8") if '"init-agents"' in line]
+if len(inits) != 1:
+    problems.append(f"init-agents ran {len(inits)} times")
+print("\n".join(problems))
+sys.exit(1 if problems else 0)
+PY
+then
+  ok "healer-and-generator-playwright"
+else
+  bad "healer-and-generator-playwright" "exit $code"$'\n'"$(cat "$work/pw-both.log" "$work/pw-healer-and-generator-playwright.log")"
+fi
+
+echo
 echo "run-agent.sh"
 bin="$work/bin"
 mkdir -p "$bin"
@@ -954,6 +1214,39 @@ run_dir="$work/pw-playwright-opencode" run_case opencode-playwright-healer 0 \
   ENGINE=opencode AGENT=playwright-test-healer MAX_TURNS=40 OPENCODE_MODEL=openrouter/test-model EXPECTED_OUTPUT=results/heal-report.json
 run_dir="$work/pw-playwright-claude" run_case platform-healer-not-staged-with-healer-playwright 2 - \
   ENGINE=claude AGENT=healer MAX_TURNS=40 EXPECTED_OUTPUT=results/heal-report.json
+# Playwright's planner and generator (GENERATOR=playwright), as the generate job runs them: the tools of their MCP
+# server that they list, by name (the planner's without the withheld browser_run_code_unsafe), and with
+# AGENT_RULES=none no AGENT-RULES.md.
+planner_tools="" generator_tools=""
+for tool in browser_click browser_close browser_console_messages browser_drag browser_evaluate browser_file_upload \
+    browser_handle_dialog browser_hover browser_navigate browser_navigate_back browser_network_request \
+    browser_network_requests browser_press_key browser_select_option browser_snapshot browser_take_screenshot \
+    browser_type browser_wait_for planner_setup_page planner_save_plan; do
+  planner_tools+=",mcp__playwright-test__$tool"
+done
+for tool in browser_click browser_drag browser_evaluate browser_file_upload browser_handle_dialog browser_hover \
+    browser_navigate browser_press_key browser_select_option browser_snapshot browser_type \
+    browser_verify_element_visible browser_verify_list_visible browser_verify_text_visible browser_verify_value \
+    browser_wait_for generator_read_log generator_setup_page generator_write_test; do
+  generator_tools+=",mcp__playwright-test__$tool"
+done
+run_dir="$work/pw-gen-playwright-claude" run_case claude-playwright-planner 0 \
+  "-p Do the task. --agent playwright-test-planner --settings $root/settings/claude-settings.json --allowedTools Read,Edit,Write,Glob,Grep,Agent,Task$planner_tools --mcp-config .mcp.json --strict-mcp-config --permission-mode dontAsk --max-turns 20" \
+  ENGINE=claude AGENT=playwright-test-planner MCP_SERVER=playwright-test AGENT_RULES=none MAX_TURNS=20 EXPECTED_OUTPUT=results/plan.md
+run_dir="$work/pw-gen-playwright-claude" run_case claude-playwright-generator 0 \
+  "-p Do the task. --agent playwright-test-generator --settings $root/settings/claude-settings.json --allowedTools Read,Edit,Write,Glob,Grep,Agent,Task$generator_tools --mcp-config .mcp.json --strict-mcp-config --permission-mode dontAsk --max-turns 80" \
+  ENGINE=claude AGENT=playwright-test-generator MCP_SERVER=playwright-test AGENT_RULES=none MAX_TURNS=80
+run_dir="$work/pw-gen-playwright-claude" run_case claude-pr-writer-with-generator-playwright 0 \
+  "-p Do the task. --agent pr-writer --append-system-prompt-file $root/AGENT-RULES.md --settings $root/settings/claude-settings.json --allowedTools Read,Edit,Write,Glob,Grep,Agent,Task --strict-mcp-config --permission-mode dontAsk --max-turns 20" \
+  ENGINE=claude AGENT=pr-writer AGENT_RULES=platform MAX_TURNS=20 EXPECTED_OUTPUT=PR_BODY.md
+run_dir="$work/pw-gen-playwright-opencode" run_case opencode-playwright-planner 0 \
+  "run --agent playwright-test-planner --model openrouter/test-model Do the task." \
+  ENGINE=opencode AGENT=playwright-test-planner AGENT_RULES=none MAX_TURNS=20 OPENCODE_MODEL=openrouter/test-model EXPECTED_OUTPUT=results/plan.md
+run_dir="$work/pw-gen-playwright-claude" run_case platform-planner-not-staged-with-generator-playwright 2 - \
+  ENGINE=claude AGENT=planner MAX_TURNS=20 EXPECTED_OUTPUT=results/plan.md
+run_dir="$work/pw-default-opencode" run_case opencode-no-rules-needs-an-empty-agents-md 2 - \
+  ENGINE=opencode AGENT=planner AGENT_RULES=none MAX_TURNS=20 EXPECTED_OUTPUT=results/plan.md
+run_case unknown-agent-rules-fails 2 - ENGINE=claude AGENT=triage AGENT_RULES=some MAX_TURNS=7
 run_case missing-output-fails 1 - ENGINE=claude AGENT=triage MAX_TURNS=7 EXPECTED_OUTPUT=results/triage.json STUB_WRITE=0
 run_case early-stop-with-output-passes 0 - ENGINE=opencode AGENT=healer MAX_TURNS=7 EXPECTED_OUTPUT=results/heal-report.json STUB_EXIT=3
 run_case unknown-engine-fails 2 - ENGINE=gemini AGENT=triage MAX_TURNS=7
@@ -1017,6 +1310,188 @@ then
   ok "healer-input-wiring"
 else
   bad "healer-input-wiring" "$(cat "$work/healer-input.log")"
+fi
+
+echo
+echo "generate-tests.yml, generator input (platform by default; playwright changes the planner and generator only)"
+if python3 - "$root/.github/workflows/generate-tests.yml" "$root/.github/workflows/test-and-heal.yml" \
+    > "$work/generator-input.log" 2>&1 <<'PY'
+import sys
+
+import yaml
+
+workflow = yaml.safe_load(open(sys.argv[1], encoding="utf-8"))
+problems = []
+
+
+def expect(condition, message):
+    if not condition:
+        problems.append(message)
+
+
+inputs = (workflow.get("on") or workflow.get(True))["workflow_call"]["inputs"]   # YAML 1.1 reads `on` as true
+expect(inputs.get("generator", {}).get("default") == "platform" and inputs["generator"].get("type") == "string",
+       f"the generator input must be a string, default platform: {inputs.get('generator')}")
+job = workflow["jobs"]["generate"]
+expect(job.get("env", {}).get("GENERATOR") == "${{ inputs.generator }}", "the job must pass the input on as GENERATOR")
+steps = job["steps"]
+names = [step.get("name") for step in steps]
+
+
+def step(name):
+    return next((s for s in steps if s.get("name") == name), {})
+
+
+check = step("Check the generator input")
+expect(steps[0] is check and "playwright)" in check.get("run", "") and "platform)" in check.get("run", "")
+       and "FRAMEWORK" in check.get("run", ""), "the job must check the generator input first")
+stage = next((s for s in steps if s.get("id") == "stage"), {})
+expect("GENERATOR_PROVENANCE" in stage.get("env", {}) and "provenance=" in stage.get("run", ""),
+       "the staging step must keep the provenance as its output")
+plan, generate = step("Plan (planner agent)"), step("Generate tests (generator agent)")
+record, files = step("Record the repository before Playwright's agents"), step("Check what Playwright's agents changed")
+for name, s, script in (("record", record, "playwright-agent-files.sh\" record"),
+                        ("check", files, "playwright-agent-files.sh\" check")):
+    expect(s.get("if") == "inputs.generator == 'playwright'" and script in s.get("run", ""),
+           f"the {name} step of scripts/playwright-agent-files.sh must run with generator playwright only: {s}")
+# Order: the app for the agents, the record, the planner, the generator, the check, then the app with APP_ENV.
+order = [names.index(n) if n in names else -1 for n in (
+    "Start the app for the agents", "Record the repository before Playwright's agents", "Plan (planner agent)",
+    "Generate tests (generator agent)", "Check what Playwright's agents changed",
+    "Start the app for the test run (with APP_ENV)", "Open pull request")]
+expect(-1 not in order and order == sorted(order), f"step order: {order}")
+for s, role, agent, prompt in ((plan, "planner", "playwright-test-planner",
+                                "Read spec.md and write results/plan.md as described in your instructions."),
+                               (generate, "generator", "playwright-test-generator",
+                                "Implement the scenarios in results/plan.md as tests in")):
+    env = s.get("env", {})
+    expect(env.get("AGENT") == f"${{{{ inputs.generator == 'playwright' && '{agent}' || '{role}' }}}}",
+           f"{role} AGENT: {env.get('AGENT')}")
+    expect(env.get("MCP_SERVER") == "${{ inputs.generator == 'playwright' && 'playwright-test' || needs.config.outputs.mcp }}",
+           f"{role} MCP_SERVER: {env.get('MCP_SERVER')}")
+    expect(env.get("AGENT_RULES") == "${{ inputs.generator == 'playwright' && 'none' || 'platform' }}",
+           f"{role} AGENT_RULES: {env.get('AGENT_RULES')}")
+    expect(env.get("PROMPT", "").startswith(prompt), f"the platform {role}'s task changed: {env.get('PROMPT')}")
+    theirs = env.get(f"PLAYWRIGHT_{role.upper()}_PROMPT", "")
+    # Their task: the spec's plan or the plan's tests, the app and the test directory, and how to save their work, but
+    # none of the platform's conventions (the framework config) or rules.
+    expect(theirs and ".agentic-qa" not in theirs and "${{ env.TEST_DIR }}" in theirs and "app_url" in theirs,
+           f"Playwright's {role} task: {theirs}")
+    expect(f'if [ "$GENERATOR" = playwright ]; then PROMPT="$PLAYWRIGHT_{role.upper()}_PROMPT"; fi' in s.get("run", ""),
+           f"only generator playwright may swap the {role}'s task")
+expect("spec.md" in plan.get("env", {}).get("PLAYWRIGHT_PLANNER_PROMPT", "")
+       and "planner_save_plan, fileName results/plan.md" in plan.get("env", {}).get("PLAYWRIGHT_PLANNER_PROMPT", ""),
+       "Playwright's planner must read spec.md and save its plan to results/plan.md")
+expect(plan.get("env", {}).get("EXPECTED_OUTPUT") == "results/plan.md", "the planner must still have to write the plan")
+expect("results/plan.md" in generate.get("env", {}).get("PLAYWRIGHT_GENERATOR_PROMPT", "")
+       and "generator_write_test" in generate.get("env", {}).get("PLAYWRIGHT_GENERATOR_PROMPT", ""),
+       "Playwright's generator must implement results/plan.md with generator_write_test")
+summary = step("Job summary")
+expect("results/provenance.json" in summary.get("run", "") and "steps.stage.outputs.provenance" in str(summary.get("env")),
+       "the job summary must write results/provenance.json from the staging step's output")
+# Nothing else depends on the generator, and test-and-heal.yml doesn't know it.
+for s in steps:
+    if s not in (check, record, plan, generate, files, summary):
+        expect("inputs.generator" not in yaml.safe_dump(s) and "GENERATOR" not in str(s.get("run", "")).replace(
+            "GENERATOR_PROVENANCE", ""), f"step {s.get('name')} must not depend on the generator")
+heal = open(sys.argv[2], encoding="utf-8").read()
+expect("inputs.generator" not in heal and "GENERATOR" not in heal, "test-and-heal.yml must not depend on the generator")
+print("\n".join(problems))
+sys.exit(1 if problems else 0)
+PY
+then
+  ok "generator-input-wiring"
+else
+  bad "generator-input-wiring" "$(cat "$work/generator-input.log")"
+fi
+
+echo
+echo "playwright-agent-files.sh (generator: playwright: the seed test, and nothing changed outside the test directory)"
+paf_repo() {  # paf_repo <name>: a repository with tracked tests and a README, a run artefact, and a file the app wrote
+  paf="$work/paf-$1"
+  rm -rf "$paf" "$work/paf-$1.json"
+  mkdir -p "$paf/tests"
+  git -C "$paf" init -q
+  echo "test('a', () => {});" > "$paf/tests/a.spec.ts"
+  echo "# app" > "$paf/README.md"
+  git -C "$paf" add -A
+  git -C "$paf" -c user.email=t@example.com -c user.name=t -c commit.gpgsign=false commit -qm base
+  echo "/results/" >> "$paf/.git/info/exclude"
+  echo "started" > "$paf/app.log"   # written before the agents, e.g. by the app the workflow started
+}
+paf_run() {  # paf_run <name> record|check: sets $code; the output is in $work/paf-<name>.log
+  set +e
+  (cd "$paf" && TEST_DIR=tests PLAYWRIGHT_FILES_STATE="$work/paf-$1.json" \
+    bash "$root/scripts/playwright-agent-files.sh" "$2" > "$work/paf-$1.log" 2>&1)
+  code=$?
+  set -e
+}
+# What Playwright's agents write: the seed test their setup tools create, a test, and the plan in results/.
+paf_repo seed-removed
+paf_run seed-removed record
+printf "test('seed', async ({ page }) => {\n  // generate code here.\n});\n" > "$paf/tests/seed.spec.ts"
+mkdir -p "$paf/tests/generated" "$paf/results"
+echo "test('b', () => {});" > "$paf/tests/generated/b.spec.ts"
+echo "# Plan" > "$paf/results/plan.md"
+paf_run seed-removed check
+if [ "$code" -eq 0 ] && [ ! -e "$paf/tests/seed.spec.ts" ] && [ -e "$paf/tests/generated/b.spec.ts" ] \
+    && grep -qF "removed tests/seed.spec.ts" "$work/paf-seed-removed.log" \
+    && grep -qF "  tests/generated/b.spec.ts" "$work/paf-seed-removed.log" \
+    && ! grep -qF "app.log" "$work/paf-seed-removed.log"; then
+  ok "playwright-agent-files-removes-the-new-seed-test"
+else
+  bad "playwright-agent-files-removes-the-new-seed-test" "exit $code"$'\n'"$(cat "$work/paf-seed-removed.log")"
+fi
+# A seed test the project already has stays, tracked or not.
+for kind in tracked untracked; do
+  paf_repo "seed-$kind"
+  printf "test('seed', async ({ page }) => {});\n" > "$paf/tests/seed.spec.ts"
+  if [ "$kind" = tracked ]; then
+    git -C "$paf" add tests/seed.spec.ts
+    git -C "$paf" -c user.email=t@example.com -c user.name=t -c commit.gpgsign=false commit -qm seed
+  fi
+  paf_run "seed-$kind" record
+  paf_run "seed-$kind" check
+  if [ "$code" -eq 0 ] && [ -e "$paf/tests/seed.spec.ts" ] && ! grep -qF "removed" "$work/paf-seed-$kind.log"; then
+    ok "playwright-agent-files-keeps-a-$kind-seed-test"
+  else
+    bad "playwright-agent-files-keeps-a-$kind-seed-test" "exit $code"$'\n'"$(cat "$work/paf-seed-$kind.log")"
+  fi
+done
+# Outside the test directory: a plan saved to specs/, a changed README, a deleted tracked file, and the file the app
+# wrote before the agents, changed again since.
+paf_repo outside
+echo "// helper" > "$paf/helper.ts"
+git -C "$paf" add helper.ts
+git -C "$paf" -c user.email=t@example.com -c user.name=t -c commit.gpgsign=false commit -qm helper
+paf_run outside record
+mkdir -p "$paf/specs"
+echo "# Plan" > "$paf/specs/plan.md"
+echo "# changed" >> "$paf/README.md"
+rm "$paf/helper.ts"
+echo "more" >> "$paf/app.log"
+echo "test('c', () => {});" > "$paf/tests/c.spec.ts"
+paf_run outside check
+if [ "$code" -eq 1 ] && grep -qF "::error::Playwright's planner and generator changed files outside the test directory (tests/): README.md, app.log, helper.ts, specs/plan.md." "$work/paf-outside.log"; then
+  ok "playwright-agent-files-fails-on-changes-outside-the-test-directory"
+else
+  bad "playwright-agent-files-fails-on-changes-outside-the-test-directory" "exit $code"$'\n'"$(cat "$work/paf-outside.log")"
+fi
+paf_repo no-state
+paf_run no-state check
+if [ "$code" -eq 2 ] && grep -qF "run \`playwright-agent-files.sh record\` before the agents" "$work/paf-no-state.log"; then
+  ok "playwright-agent-files-needs-a-record-first"
+else
+  bad "playwright-agent-files-needs-a-record-first" "exit $code"$'\n'"$(cat "$work/paf-no-state.log")"
+fi
+set +e
+(cd "$paf" && bash "$root/scripts/playwright-agent-files.sh" remove > "$work/paf-usage.log" 2>&1)
+code=$?
+set -e
+if [ "$code" -eq 2 ] && grep -qF "usage: playwright-agent-files.sh record|check" "$work/paf-usage.log"; then
+  ok "playwright-agent-files-usage"
+else
+  bad "playwright-agent-files-usage" "exit $code"$'\n'"$(cat "$work/paf-usage.log")"
 fi
 
 echo

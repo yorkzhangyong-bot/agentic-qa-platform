@@ -11,8 +11,9 @@ HEALER=playwright (scripts/stage-agents.sh): no Playwright, no network, and none
   anything else              prints "PLAYWRIGHT-STUB-RAN <arguments>", as the permission tests' stub does
 
 Each call is appended to $FAKE_PLAYWRIGHT_LOG, when set, as a JSON line: its arguments and the folder it ran in.
-FAKE_PLAYWRIGHT_BREAK makes init-agents write what stage-agents.sh must refuse: "fail" (it fails), "no-healer" (no
-healer agent) or "other-server" (a healer tool of another MCP server).
+FAKE_PLAYWRIGHT_BREAK makes init-agents write what stage-agents.sh must refuse: "fail" (it fails), "no-<role>" (no
+healer, planner or generator agent), "other-server" (a healer tool of another MCP server) or "other-server-<role>"
+(a tool of another MCP server for that agent).
 """
 
 import json
@@ -22,8 +23,8 @@ import sys
 
 HERE = pathlib.Path(__file__).resolve().parent
 SERVER = "playwright-test"
-# The tools Playwright 1.65.0's agents list: built-in ones by Claude Code's and OpenCode's names, and the test MCP
-# server's.
+# The tools Playwright 1.65.0's agents list, in its order: built-in ones by Claude Code's and OpenCode's names, and
+# the test MCP server's. The planner's include browser_run_code_unsafe, which stage-agents.sh withholds.
 AGENTS = {
     "playwright-test-healer": {
         "claude": ["Glob", "Grep", "Read", "LS", "Edit", "MultiEdit", "Write"],
@@ -35,15 +36,21 @@ AGENTS = {
     "playwright-test-generator": {
         "claude": ["Glob", "Grep", "Read", "LS"],
         "opencode": ["ls", "glob", "grep", "read"],
-        "mcp": ["browser_click", "browser_navigate", "browser_snapshot", "generator_setup_page",
-                "generator_write_test"],
+        "mcp": ["browser_click", "browser_drag", "browser_evaluate", "browser_file_upload", "browser_handle_dialog",
+                "browser_hover", "browser_navigate", "browser_press_key", "browser_select_option", "browser_snapshot",
+                "browser_type", "browser_verify_element_visible", "browser_verify_list_visible",
+                "browser_verify_text_visible", "browser_verify_value", "browser_wait_for", "generator_read_log",
+                "generator_setup_page", "generator_write_test"],
         "extra": {"model": "sonnet", "color": "blue"},
     },
     "playwright-test-planner": {
         "claude": ["Glob", "Grep", "Read", "LS"],
         "opencode": ["ls", "glob", "grep", "read"],
-        "mcp": ["browser_navigate", "browser_run_code_unsafe", "browser_snapshot", "planner_setup_page",
-                "planner_save_plan"],
+        "mcp": ["browser_click", "browser_close", "browser_console_messages", "browser_drag", "browser_evaluate",
+                "browser_file_upload", "browser_handle_dialog", "browser_hover", "browser_navigate",
+                "browser_navigate_back", "browser_network_request", "browser_network_requests", "browser_press_key",
+                "browser_run_code_unsafe", "browser_select_option", "browser_snapshot", "browser_take_screenshot",
+                "browser_type", "browser_wait_for", "planner_setup_page", "planner_save_plan"],
         "extra": {"model": "sonnet", "color": "green"},
     },
 }
@@ -71,11 +78,12 @@ def init_agents(loop):
         return 1
     write("specs/README.md", "# Specs\n")
     write("seed.spec.ts", "import { test } from '@playwright/test';\n\ntest('seed', async ({ page }) => {});\n")
-    agents = {name: spec for name, spec in AGENTS.items() if not (broken == "no-healer" and "healer" in name)}
-    # (server, tool) pairs: the test MCP server's, and with "other-server" one of the browser server's for the healer.
+    agents = {name: spec for name, spec in AGENTS.items() if broken != f"no-{name.rsplit('-', 1)[1]}"}
+    # (server, tool) pairs: the test MCP server's, and with "other-server[-<role>]" one of the browser server's for that
+    # agent (the healer by default).
     mcp = {name: [(SERVER, tool) for tool in spec["mcp"]] for name, spec in agents.items()}
-    if broken == "other-server":
-        mcp["playwright-test-healer"].append(("browser", "browser_navigate"))
+    if broken.startswith("other-server"):
+        mcp[f"playwright-test-{broken[len('other-server-'):] or 'healer'}"].append(("browser", "browser_navigate"))
     if loop == "claude":
         for name, spec in agents.items():
             tools = spec["claude"] + [f"mcp__{server}__{tool}" for server, tool in mcp[name]]

@@ -2,9 +2,11 @@
 """fake_mcp.py — a stand-in for Playwright's test MCP server (`npx playwright run-test-mcp-server`) in the engine
 permission tests: a stdio MCP server whose tools only report that they ran.
 
-It offers a few of the real server's tools, some that Playwright's healer agent lists (test_run, test_debug,
-test_list, browser_snapshot) and some that it doesn't (browser_navigate, browser_run_code_unsafe). A call answers
-"FAKE-MCP-RAN <tool>", so a test can tell from the agent's tool results which calls the engine let through.
+It offers a few of the real server's tools: some that Playwright's healer agent lists (test_run, test_debug,
+test_list, browser_snapshot) and some that it doesn't (browser_navigate, browser_run_code_unsafe), and the planner's
+and generator's own (planner_setup_page, planner_save_plan, generator_setup_page, generator_read_log,
+generator_write_test). A call answers "FAKE-MCP-RAN <tool>", so a test can tell from the agent's tool results which
+calls the engine let through.
 
 Usage: python3 fake_mcp.py   (fake_playwright.py run-test-mcp-server runs it for the engine, which talks JSON-RPC to
 it over stdin and stdout, one message per line)
@@ -13,7 +15,8 @@ it over stdin and stdout, one message per line)
 import json
 import sys
 
-TOOLS = ("test_run", "test_debug", "test_list", "browser_snapshot", "browser_navigate", "browser_run_code_unsafe")
+TOOLS = ("test_run", "test_debug", "test_list", "browser_snapshot", "browser_navigate", "browser_run_code_unsafe",
+         "planner_setup_page", "planner_save_plan", "generator_setup_page", "generator_read_log", "generator_write_test")
 MARKER = "FAKE-MCP-RAN"
 
 
