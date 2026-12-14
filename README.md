@@ -84,6 +84,9 @@ Reusable GitHub Actions workflows and AI agents for UI testing with **Playwright
   - a *generator* agent implements it, with locators confirmed against the live app;
   - the workflow runs the tests, checks the diff with `anti-cheat.sh` and opens a pull request.
 
+  With `generator: playwright`, Playwright's own planner and generator take the platform's place, to compare the
+  two (see [Playwright's planner and generator](#playwrights-planner-and-generator-generator-playwright)).
+
 Whatever the test framework, the agents inspect the running app through one MCP server, `browser`
 (`@playwright/mcp`).
 
@@ -172,6 +175,8 @@ generate-tests.yml
   config ──► generate: fetch-spec.sh → spec.md, stage-agents.sh
                        app-server.sh start (without APP_ENV) → run-agent.sh planner → results/plan.md
                        run-agent.sh generator → tests + results/generate-report.json → app-server.sh stop
+                       (with generator: playwright, Playwright's own planner and generator, between
+                       playwright-agent-files.sh record and check; see Playwright's planner and generator)
                        app-server.sh start (with APP_ENV) → run tests → app-server.sh stop
                        write-summary.sh → anti-cheat.sh → run-agent.sh pr-writer → PR auto-generate/<run_id>
 ```
@@ -275,7 +280,8 @@ OpenCode's known gaps:
 │   ├── install-deps.sh          the framework's install commands, each retried when it fails
 │   ├── install-browsers.sh      Playwright browsers: apt retried, a launch check, the cache key
 │   ├── load-app-env.sh          APP_ENV secret → the test runs' environment, never an agent's
-│   └── app-server.sh            starts the consumer's app for a job (app_start_command), waits for it, stops it
+│   ├── app-server.sh            starts the consumer's app for a job (app_start_command), waits for it, stops it
+│   └── playwright-agent-files.sh  generator: playwright: removes the seed test, fails on changes outside test_dir
 ├── tests/                       fixture tests for the scripts (bash tests/run-tests.sh)
 │   ├── anti-cheat/              base/ sample project + *.diff fixtures (pass-* and fail-*)
 │   ├── parse-report/            Playwright, Cypress, Surefire XML + expected JSON
@@ -285,8 +291,8 @@ OpenCode's known gaps:
 │   ├── app-server/              app.py: a stand-in app for the app-server.sh tests
 │   ├── locator-check/           tests before and after healing, a failing run, recorded probe output
 │   ├── locator-probe/           a TypeScript Playwright project: the locator check with a real browser (CI)
-│   ├── playwright-healer/       healer: playwright: stand-ins for Playwright's CLI and test MCP server, and a
-│   │                            project for the check with the real Playwright (CI)
+│   ├── playwright-healer/       healer: playwright and generator: playwright: stand-ins for Playwright's CLI and
+│   │                            test MCP server, and a project for the check with the real Playwright (CI)
 │   ├── platform-checkout/       check.py: the workflows' sparse platform checkout, its exclusions and coverage
 │   └── fetch-spec/              Spec Kit folder fixture + expected spec.md
 ├── evals/                       offline evaluations (evals/README.md): triage cases, sample project, runner
@@ -522,6 +528,7 @@ same, and the healer runs on the same engine and model.
 | `playwright_browsers` | no | `""` | Playwright browsers to install, as in `test-and-heal.yml`. |
 | `plan_max_turns` | no | `20` | Turn budget for the planner agent. |
 | `generate_max_turns` | no | `80` | Turn budget for the generator agent. |
+| `generator` | no | `platform` | Planner and generator agents: `platform` (`agents/<framework>/planner.md` and `generator.md`) or `playwright`, Playwright's own planner and generator agents, generated at run time by the project's Playwright (framework `playwright` only), without the platform's rules. For comparing the two; the rest of the run stays the same. See [Playwright's planner and generator](#playwrights-planner-and-generator-generator-playwright). |
 | `claude_code_version` | no | `"2.1.283"` | Version of `@anthropic-ai/claude-code` (engine `claude`). |
 | `opencode_version` | no | `"1.19.5"` | Version of `opencode-ai` (engine `opencode`). Unverified default. |
 | `opencode_model` | no | `deepseek/deepseek-flash` | Model for the OpenCode agents. |
@@ -537,10 +544,62 @@ Permissions: `contents: write` and `pull-requests: write`, plus `issues: read` s
 
 How it runs:
 - The job fails if the planner doesn't write `results/plan.md`, or if no test files change.
-- The [job summary](#job-summary) shows the results of the test run after generation.
+- The [job summary](#job-summary) shows the results of the test run after generation, and which planner and
+  generator ran. `results/provenance.json` in the `auto-generate-results` artifact records them.
 - The PR goes to branch `auto-generate/<run_id>` with the label `auto-generate`. It is opened as a **draft** if
   the tests fail after generation, for example because of a possible app bug the generator refused to hide.
 - Timeout (90 minutes) and concurrency work as in `test-and-heal.yml`.
+- With `generator: playwright` the planner and generator are Playwright's own; see
+  [Playwright's planner and generator](#playwrights-planner-and-generator-generator-playwright).
+
+#### Playwright's planner and generator (`generator: playwright`)
+
+`generator: playwright` runs Playwright's own planner and generator agents in the `generate` job instead of
+`agents/playwright/planner.md` and `generator.md`, to compare the two, for example on the benchmark. Only the planner
+and generator change: the spec, the app, the test run after generation, anti-cheat, the pull-request writer and the
+PR stay the same, and the agents run on the same engine and model.
+
+- **Generated at run time, never kept here.** As for [Playwright's healer](#playwrights-healer-healer-playwright),
+  `stage-agents.sh` runs the project's own Playwright as `playwright init-agents --loop=<engine>` in a temporary
+  folder outside the repository. Its planner, `playwright-test-planner`, and generator,
+  `playwright-test-generator`, take the place of the platform's planner and generator, and its test MCP server the
+  `browser` server's, with the same changes as for the healer (Claude Code: no `model: sonnet`; OpenCode: an agent
+  file with `mode: all`, `opencode_model`, and its `tools` map as deny and allow rules).
+- **Their tools.** Playwright 1.65.0's planner lists Glob, Grep, Read and LS and 21 tools of the test MCP server: 18
+  `browser_*` tools to explore the app, `browser_run_code_unsafe`, `planner_setup_page` and `planner_save_plan`. Its
+  generator lists the same built-in tools and 19: 12 `browser_*` tools, four `browser_verify_*` tools,
+  `generator_setup_page`, `generator_read_log` and `generator_write_test`. Neither lists Write, Edit or a shell: they
+  write through `planner_save_plan` and `generator_write_test`. `browser_run_code_unsafe`, which runs JavaScript in
+  the test server's Node.js process, past the engine's `/proc` and secret denies, is withheld: staging takes any tool
+  Playwright names `*_unsafe` out of the agent's tools, so the engine neither offers nor allows it.
+- **None of the platform's rules.** For a fair comparison they get neither `AGENT-RULES.md` (the five scenario
+  questions, cleanup, race-free assertions, known behaviour) nor the platform's framework config. On Claude Code
+  `run-agent.sh` appends no rules (`AGENT_RULES=none`). On OpenCode, which gives `AGENTS.md` to every agent,
+  `AGENTS.md` is staged empty, and the platform's own agents in the job, such as the pr-writer, get `AGENT-RULES.md`
+  at the end of their prompt instead.
+- **The same security limits.** The engine permissions (no shell, `/proc` and the folders outside the workspace
+  denied, as `tests/engine-permissions/` checks for them), the sparse platform checkout without `evals/`, and the
+  two app phases, so they never see `APP_ENV`. Their MCP tools write from the test server's process, where the
+  engine's edit rules don't reach: `generator_write_test` only inside the Playwright config's `testDir`, but
+  `planner_save_plan` anywhere in the repository. So `scripts/playwright-agent-files.sh` records what git status
+  shows before the planner, and after the generator fails the job if anything outside `test_dir` changed. Set
+  `test_dir` to the Playwright config's `testDir`.
+- **Their task.** The same inputs as the platform's: the planner gets `spec.md`, the app URL and the test
+  directory, and saves its plan with `planner_save_plan` as `results/plan.md`, which the job requires as for the
+  platform's planner. The generator gets the plan, the app URL and the test directory, and writes each test with
+  `generator_write_test`. It has no tool to write `results/generate-report.json`, so the PR description relies on
+  the diff.
+- **Seed test and plan files.** `init-agents` also writes `seed.spec.ts` and `specs/README.md`; they stay in its
+  temporary folder and are deleted with it. At run time `planner_setup_page` and `generator_setup_page` need a seed
+  test and, when the project has none, create `<testDir>/seed.spec.ts`, an empty test. If it wasn't there before the
+  planner and git doesn't track it, `playwright-agent-files.sh` deletes it after the generator, so it is neither run
+  nor committed; a seed the project has stays. The plan stays in `results/`, which is never committed and is
+  uploaded with the `auto-generate-results` artifact. A plan or other file the agents leave outside `test_dir`
+  stops the job before the pull request.
+- **Provenance.** `results/provenance.json` records, for either choice, which planner and generator ran, on which
+  engine and model, with which rules, and the SHA-256 of each staged file; for Playwright's, also the Playwright
+  version, the `init-agents` command, the SHA-256 of each generated file they came from, their tools, what was
+  withheld and what staging changed.
 
 ### `_select-framework.yml` (used by both workflows)
 
@@ -1074,6 +1133,14 @@ These are **not** detected by the scripts and must be checked by the reviewer (t
   on both engines, and on OpenCode so must application source and paths outside the workspace. Its `test_run`
   runs the tests in the server's process, with the agent step's environment, as `npx playwright test` does for the
   platform's healer.
+- **Playwright's planner and generator get the same limits** (`generator: playwright`; see
+  [Playwright's planner and generator](#playwrights-planner-and-generator-generator-playwright)), but none of the
+  platform's rules. They may use only the tools their definitions list, and `browser_run_code_unsafe`, which the
+  planner lists, is withheld. They have no shell and no write or edit tool of the engine. Their MCP tools write from
+  the test server's process, past the engine's edit rules, so `scripts/playwright-agent-files.sh` fails the job if
+  anything outside `test_dir` changed. `tests/engine-permissions/check.py` runs both on both engines: their own MCP
+  tools run, `browser_run_code_unsafe`, `test_run`, a shell and a write tool aren't offered, `/proc` is refused, and
+  the model gets Playwright's prompt without `AGENT-RULES.md` or the platform's planner or generator prompt.
 - **Checkouts use `persist-credentials: false`**, so agents can't push with the workflow token. Only
   `create-pull-request` pushes, after the guardrails pass.
 - **App secrets (`APP_ENV`) never reach an agent step.** Only test runs get them, masked in the logs; see
@@ -1129,11 +1196,24 @@ These are **not** detected by the scripts and must be checked by the reviewer (t
       alone, the provenance must be right, and the changes must be exactly the documented ones;
     - a failed `init-agents`, a missing healer, a healer tool of another server, no Playwright in the project,
       another framework and an unknown `HEALER` must fail and stage nothing;
-  - `run-agent.sh`: the command lines are checked with stub `claude` / `opencode` executables, Playwright's healer's
-    too (its listed MCP tools allowed by name);
+    - `GENERATOR=platform` must stage exactly what the default stages. With `GENERATOR=playwright`, for each engine,
+      Playwright's planner and generator must take the platform's place, and no staged agent may hold the
+      platform's planner or generator prompt. The planner must lose `browser_run_code_unsafe`, they must get none
+      of the platform's rules (on OpenCode an empty `AGENTS.md`, and `AGENT-RULES.md` at the end of the platform's
+      agents' prompts), and the provenance must be right. A missing generator, a planner tool of another server, no
+      Playwright, another framework and an unknown `GENERATOR` must fail and stage nothing;
+  - `run-agent.sh`: the command lines are checked with stub `claude` / `opencode` executables, Playwright's agents'
+    too (their listed MCP tools allowed by name, and for the planner and generator no `AGENT-RULES.md`);
   - `test-and-heal.yml`'s `healer` input: it must default to `platform` and be checked first. Unless it is
     `playwright`, the heal step must run the platform's healer with its task unchanged. Triage, the defect reports
     and the verdict must not depend on it;
+  - `generate-tests.yml`'s `generator` input: it must default to `platform` and be checked first. Unless it is
+    `playwright`, the planner and generator steps must run the platform's agents with their tasks unchanged.
+    `playwright-agent-files.sh` must run before and after them only with `playwright`, and no other step may
+    depend on the input;
+  - `playwright-agent-files.sh`: a seed test the agents' tools created must be removed, and one the project had
+    must stay; a change outside the test directory since `record` must fail the check, and results/ and changes
+    from before must not;
   - `load-app-env.sh`: each `tests/load-app-env/*.env` must load its `*.expected` or fail on the lines its header
     names; no value may be printed outside `::add-mask::`; and no agent step or job-wide env in the workflows may
     get `APP_ENV`;
@@ -1211,7 +1291,11 @@ These are **not** detected by the scripts and must be checked by the reviewer (t
   - Playwright's healer with the real Playwright (`tests/playwright-healer/run.sh`). `stage-agents.sh` stages the
     healer that `playwright init-agents` writes for each engine, and both engines' healers must get the same MCP
     tools. The staged test MCP server must offer every one of them and run the healer's loop headless in Chromium:
-    `test_run` reports the drifted test, and `test_debug` pauses on its error with a page snapshot.
+    `test_run` reports the drifted test, and `test_debug` pauses on its error with a page snapshot. Then the planner
+    and generator: staged for each engine without `browser_run_code_unsafe` or the platform's rules, and between
+    `playwright-agent-files.sh record` and `check`, their tools must create the seed test, save the plan to
+    `results/plan.md`, write a test into `tests/` and refuse one outside `testDir`; the check must then remove the
+    seed test, and fail once a plan sits in `specs/`.
 - `.github/workflows/browser-install.yml` runs the Playwright browser install with apt down on a real runner. It
   runs when `scripts/install-browsers.sh`, `scripts/install-deps.sh`, `frameworks/*.json` or a workflow changes,
   and on demand (see [Installs and browsers](#installs-and-browsers)).

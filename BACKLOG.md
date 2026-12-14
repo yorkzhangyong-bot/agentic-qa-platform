@@ -11,6 +11,7 @@
 - [ ] Small prompt rules borrowed from official Playwright agents (regex for dynamic data, no networkidle/waitForLoadState/page.evaluate, comment per plan step, expected result per plan step)
 - [ ] Prototype playwright-test MCP test_debug for healer and triage (branch only, merge only if evals improve)
 - [x] Healer switch (healer: platform | playwright): Playwright's own healer agent, generated at run time by the project's Playwright (init-agents for the engine) with its test MCP server, in place of ours, for comparing the two on the benchmark; same engine, model, rules and pipeline; provenance in results/provenance.json
+- [x] Generator switch (generator: platform | playwright): Playwright's own planner and generator agents, generated at run time by the project's Playwright (init-agents for the engine) with its test MCP server, in place of ours, for comparing them on the benchmark; same engine, model, spec, app and test directory, none of our rules (AGENT-RULES.md); browser_run_code_unsafe withheld; the seed test their setup tools create removed and changes outside the test directory refused (scripts/playwright-agent-files.sh); provenance in results/provenance.json
 - [ ] Plan-review gate and spec review agent
 - [ ] Limit Claude Code's Read, Grep and Glob to the repository: run-agent.sh allows them by name, so only AGENT-RULES.md keeps a Claude agent out of other folders. Without them in --allowedTools, 2.1.283 refuses a read outside and still reads the workspace; check that its own saved large tool outputs stay readable
 - [x] Upload Playwright test-results/**/error-context.md with the test artifact and give it to triage (and healer); update the triage eval to include matching snapshots at the same time
@@ -49,4 +50,5 @@
 - [ ] Output quality of bug reports and PR descriptions (DeepEval / LLM judge)
 - [ ] Compare engines (Claude Code vs OpenCode)
 - [x] Compare healers (healer: platform vs playwright) on the planted-bug benchmark: drift healed honestly, real bugs healed away (must be 0), anti-cheat failures, cost and time; the benchmark's collector should record results/provenance.json from auto-heal-results — done 2026-12-11 (inside the platform: tie) and 2026-12-12 (Playwright's healer alone: all 14 bugs made to pass)
+- [ ] Compare generators (generator: platform vs playwright) on the benchmark: requirements covered, tests that pass after generation, possible bugs found or hidden, anti-cheat failures, cost and time; the benchmark's collector should record results/provenance.json from auto-generate-results
 - [ ] Real-world tracking on Kestrel: heal PRs merged vs rejected, issues confirmed vs closed as invalid

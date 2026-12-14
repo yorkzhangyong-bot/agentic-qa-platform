@@ -6,7 +6,8 @@ It speaks the Anthropic Messages API (Claude Code, via ANTHROPIC_BASE_URL) and t
 turn. To the first request that offers the tools it answers with the first call; each time the engine sends back a
 tool's result, the server appends it to RECORD as a JSON line and answers with the next call, or, after the last
 one, ends the turn with a short text. Any other request gets a short text. Every request is logged to RECORD too,
-with the names of the tools it offered.
+with the names of the tools it offered and which of the texts in FAKE_MODEL_MARKERS (a JSON list, optional) its
+text holds: the system prompt and messages, so a test can tell which instructions reached the model.
 
 STEPS is one step, or a JSON array of steps. A step is a shell command, or:
   write:<absolute path>  the write tool, writing "{}" to that file
@@ -22,11 +23,25 @@ The server picks a free port on 127.0.0.1, writes it to PORT_FILE and serves unt
 """
 
 import json
+import os
 import sys
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 STEPS, RECORD, PORT_FILE = sys.argv[1], sys.argv[2], sys.argv[3]
 STEPS = json.loads(STEPS) if STEPS.startswith("[") else [STEPS]
+MARKERS = json.loads(os.environ.get("FAKE_MODEL_MARKERS") or "[]")
+
+
+def strings(node):
+    """Every string in a request body, wherever it is: the system prompt, the messages, the tool descriptions."""
+    if isinstance(node, str):
+        yield node
+    elif isinstance(node, dict):
+        for value in node.values():
+            yield from strings(value)
+    elif isinstance(node, list):
+        for value in node:
+            yield from strings(value)
 
 
 def calls(step):
@@ -87,7 +102,8 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         body = json.loads(self.rfile.read(int(self.headers.get("content-length") or 0)) or b"{}")
         names = [t.get("name") or t.get("function", {}).get("name") for t in body.get("tools") or []]
-        record({"request": self.path, "tools": names})
+        text = "\n".join(strings(body))
+        record({"request": self.path, "tools": names, "markers": [marker for marker in MARKERS if marker in text]})
         if self.path.split("?")[0].endswith("/messages/count_tokens"):
             self.send(200, json.dumps({"input_tokens": 10}))
         elif self.path.split("?")[0].endswith("/messages"):

@@ -6,6 +6,10 @@ name: generate-tests
 # Agents run on the selected engine (Claude Code or OpenCode) via scripts/stage-agents.sh and scripts/run-agent.sh.
 # With app_start_command the job starts the app itself (scripts/app-server.sh): for the agents without the
 # consumer's APP_ENV, and once more with it for the test run after generation.
+# With generator: playwright, Playwright's own planner and generator agents, generated at run time by the project's
+# Playwright, take the place of the platform's, with the same spec, app and test directory but none of the platform's
+# rules, to compare the two; scripts/playwright-agent-files.sh removes the seed test their tools create and stops the
+# job if they changed anything outside the test directory. The rest is the same.
 
 on:
   workflow_call:
@@ -82,6 +86,10 @@ on:
         description: Turn budget for the generator agent (claude --max-turns; emulated with a time limit on opencode).
         type: number
         default: 80
+      generator:
+        description: Planner and generator agents. platform (the default) is agents/<framework>/planner.md and generator.md. playwright is Playwright's own planner and generator agents (framework playwright only), generated at run time by the project's Playwright (npx playwright init-agents for the engine) and run with Playwright's test MCP server, on the same engine and model, with the same spec, app and test directory, but without the platform's rules (AGENT-RULES.md); the engine permissions, the sparse checkout and a check that they changed only the test directory still apply. For comparing the two. Its provenance goes to results/provenance.json in the auto-generate-results artifact.
+        type: string
+        default: platform
       claude_code_version:
         description: Version of @anthropic-ai/claude-code to install when engine is claude.
         type: string
@@ -173,7 +181,18 @@ jobs:
       PLAYWRIGHT_MCP_VERSION: ${{ inputs.playwright_mcp_version }}
       OPENCODE_MODEL: ${{ inputs.opencode_model }}
       MCP_TIMEOUT: "60000"
+      GENERATOR: ${{ inputs.generator }}
     steps:
+      - name: Check the generator input
+        run: |
+          case "$GENERATOR" in
+            platform) ;;
+            playwright)
+              [ "$FRAMEWORK" = playwright ] || { echo "::error::generator playwright is Playwright's own planner and generator agents, so it needs framework playwright, not '$FRAMEWORK'."; exit 1; }
+              ;;
+            *) echo "::error::Unknown generator '$GENERATOR'. Use platform or playwright."; exit 1 ;;
+          esac
+
       - name: Check engine credentials
         env:
           HAS_ANTHROPIC: ${{ secrets.ANTHROPIC_API_KEY != '' }}
@@ -331,8 +350,16 @@ jobs:
             claude --version
           fi
 
+      # The planner's and generator's provenance (scripts/stage-agents.sh: which ones, and for Playwright's the version
+      # and file hashes) is kept as this step's output, out of the agents' reach, until the job summary writes
+      # results/provenance.json.
       - name: Stage agents and engine config
-        run: bash "$PLATFORM_DIR/scripts/stage-agents.sh"
+        id: stage
+        env:
+          GENERATOR_PROVENANCE: ${{ runner.temp }}/generator-provenance.json
+        run: |
+          bash "$PLATFORM_DIR/scripts/stage-agents.sh"
+          echo "provenance=$(jq -c . "$GENERATOR_PROVENANCE")" >> "$GITHUB_OUTPUT"
 
       - name: Record base commits
         run: |
@@ -358,38 +385,76 @@ jobs:
           APP_READY_TIMEOUT: ${{ inputs.app_ready_timeout }}
         run: bash "$PLATFORM_DIR/scripts/app-server.sh" start
 
+      # generator: playwright: Playwright's agents write through their MCP tools, past the engine's edit rules, so what
+      # the repository holds now is recorded, and checked after the generator (scripts/playwright-agent-files.sh).
+      - name: Record the repository before Playwright's agents
+        if: inputs.generator == 'playwright'
+        env:
+          PLAYWRIGHT_FILES_STATE: ${{ runner.temp }}/playwright-agent-files.json
+        run: bash "$PLATFORM_DIR/scripts/playwright-agent-files.sh" record
+
+      # generator: playwright runs Playwright's planner (playwright-test-planner) with the tools of its test MCP server
+      # (playwright-test) that it lists, without the platform's rules (AGENT_RULES=none). Its task gives it what the
+      # platform's planner gets, the spec, the app and the test directory, and where to save the plan, which it saves
+      # with planner_save_plan, but none of the platform's conventions (the framework config).
       - name: Plan (planner agent)
         env:
           ANTHROPIC_API_KEY: ${{ inputs.engine == 'claude' && secrets.ANTHROPIC_API_KEY || '' }}
           DEEPSEEK_API_KEY: ${{ inputs.engine == 'opencode' && secrets.DEEPSEEK_API_KEY || '' }}
           OPENROUTER_API_KEY: ${{ inputs.engine == 'opencode' && secrets.OPENROUTER_API_KEY || '' }}
           OPENAI_API_KEY: ${{ inputs.engine == 'opencode' && secrets.OPENAI_API_KEY || '' }}
-          AGENT: planner
+          AGENT: ${{ inputs.generator == 'playwright' && 'playwright-test-planner' || 'planner' }}
+          MCP_SERVER: ${{ inputs.generator == 'playwright' && 'playwright-test' || needs.config.outputs.mcp }}
+          AGENT_RULES: ${{ inputs.generator == 'playwright' && 'none' || 'platform' }}
           MAX_TURNS: ${{ inputs.plan_max_turns }}
           EXPECTED_OUTPUT: results/plan.md
           PROMPT: >-
             Read spec.md and write results/plan.md as described in your instructions. Test dir: ${{ env.TEST_DIR }}.
             Framework config: .agentic-qa/frameworks/${{ inputs.framework }}.json. App URL: ${{ inputs.app_url || 'not provided' }}.
-        run: bash "$PLATFORM_DIR/scripts/run-agent.sh"
+          PLAYWRIGHT_PLANNER_PROMPT: >-
+            Create a test plan for the specification in spec.md. App URL: ${{ inputs.app_url || 'not provided' }}. Test
+            dir: ${{ env.TEST_DIR }}; every test file of the plan goes there. Save the plan with planner_save_plan,
+            fileName results/plan.md.
+        run: |
+          if [ "$GENERATOR" = playwright ]; then PROMPT="$PLAYWRIGHT_PLANNER_PROMPT"; fi
+          bash "$PLATFORM_DIR/scripts/run-agent.sh"
 
+      # generator: playwright runs Playwright's generator (playwright-test-generator) on the plan, as for the planner.
+      # It writes its tests with generator_write_test and has no tool to write results/generate-report.json.
       - name: Generate tests (generator agent)
         env:
           ANTHROPIC_API_KEY: ${{ inputs.engine == 'claude' && secrets.ANTHROPIC_API_KEY || '' }}
           DEEPSEEK_API_KEY: ${{ inputs.engine == 'opencode' && secrets.DEEPSEEK_API_KEY || '' }}
           OPENROUTER_API_KEY: ${{ inputs.engine == 'opencode' && secrets.OPENROUTER_API_KEY || '' }}
           OPENAI_API_KEY: ${{ inputs.engine == 'opencode' && secrets.OPENAI_API_KEY || '' }}
-          AGENT: generator
+          AGENT: ${{ inputs.generator == 'playwright' && 'playwright-test-generator' || 'generator' }}
+          MCP_SERVER: ${{ inputs.generator == 'playwright' && 'playwright-test' || needs.config.outputs.mcp }}
+          AGENT_RULES: ${{ inputs.generator == 'playwright' && 'none' || 'platform' }}
           MAX_TURNS: ${{ inputs.generate_max_turns }}
           PROMPT: >-
             Implement the scenarios in results/plan.md as tests in ${{ env.TEST_DIR }} and write results/generate-report.json
             as described in your instructions. Framework config: .agentic-qa/frameworks/${{ inputs.framework }}.json.
             App URL: ${{ inputs.app_url || 'not provided' }}.
+          PLAYWRIGHT_GENERATOR_PROMPT: >-
+            Generate a test for every test case in the test plan results/plan.md. App URL: ${{ inputs.app_url || 'not provided' }}.
+            Test dir: ${{ env.TEST_DIR }}; write each test there with generator_write_test.
         run: |
+          if [ "$GENERATOR" = playwright ]; then PROMPT="$PLAYWRIGHT_GENERATOR_PROMPT"; fi
           # No EXPECTED_OUTPUT: a missing report is only a warning, the diff is the real evidence.
           bash "$PLATFORM_DIR/scripts/run-agent.sh" || echo "::warning::The generator stopped early (exit code $?); checking what it produced."
-          if [ ! -s results/generate-report.json ]; then
+          if [ "$GENERATOR" = playwright ]; then
+            echo "Playwright's generator has no tool to write results/generate-report.json; the PR description relies on the diff."
+          elif [ ! -s results/generate-report.json ]; then
             echo "::warning::The generator agent did not write results/generate-report.json; the PR description will rely on the diff."
           fi
+
+      # The seed test their setup tools created is removed, and the job stops if they changed anything outside the
+      # test directory.
+      - name: Check what Playwright's agents changed
+        if: inputs.generator == 'playwright'
+        env:
+          PLAYWRIGHT_FILES_STATE: ${{ runner.temp }}/playwright-agent-files.json
+        run: bash "$PLATFORM_DIR/scripts/playwright-agent-files.sh" check
 
       - name: Stop the app the agents used
         if: always() && inputs.app_start_command != ''
@@ -527,17 +592,29 @@ jobs:
         env:
           PR_URL: ${{ steps.pr.outputs.pull-request-url }}
           TEST_OUTCOME: ${{ steps.run.outcome }}
+          PROVENANCE: ${{ steps.stage.outputs.provenance }}
         run: |
           {
             echo "## Auto-generate (${FRAMEWORK}, engine ${ENGINE})"
             echo
             if [ -f spec.md ]; then echo "Spec: $(head -n 1 spec.md)"; fi
-            if [ -f results/plan.md ]; then echo; echo "Scenarios planned: $(grep -cE '^### [0-9]+\.' results/plan.md || true)"; fi
+            if [ -n "$PROVENANCE" ]; then echo; echo "Planner and generator: $(jq -r .summary <<< "$PROVENANCE")"; fi
+            if [ -f results/plan.md ] && [ "$GENERATOR" = playwright ]; then   # planner_save_plan: "#### 1.2. <test>"
+              echo; echo "Scenarios planned: $(grep -cE '^#### [0-9]+\.[0-9]+\.' results/plan.md || true)"
+            elif [ -f results/plan.md ]; then
+              echo; echo "Scenarios planned: $(grep -cE '^### [0-9]+\.' results/plan.md || true)"
+            fi
             echo
             echo "Test run after generation: ${TEST_OUTCOME:-not run}"
             if [ -f results/failures.json ]; then echo; echo "Failing tests: $(jq length results/failures.json)"; fi
             if [ -n "$PR_URL" ]; then echo; echo "Pull request: $PR_URL"; fi
           } >> "$GITHUB_STEP_SUMMARY"
+          # The planner's and generator's provenance, from the staging step's output: written before any agent ran,
+          # and kept from them.
+          if [ -n "$PROVENANCE" ]; then
+            mkdir -p results
+            jq . <<< "$PROVENANCE" > results/provenance.json
+          fi
 
       - name: Upload agent results
         if: always()
