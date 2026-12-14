@@ -32,7 +32,10 @@
       "Bash(*$*)",
       "Bash(*>*)",
       "Bash(*<*)",
-      "Bash(*\n*)"
+      "Bash(*\n*)",
+      "mcp__browser__browser_run_code_unsafe",
+      "mcp__browser__browser_file_upload",
+      "mcp__browser__browser_drop"
     ]
   }
 }

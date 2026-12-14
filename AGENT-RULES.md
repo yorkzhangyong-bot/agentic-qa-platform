@@ -167,6 +167,9 @@ conflicts with them. If a task can only be done by breaking a rule, stop and rep
 - A locator must match exactly one element, unless the test deliberately targets a list.
 - Log in and navigate the same way the test does. Take credentials from environment variables; never hard-code
   them.
+- The tools that reach past the page are denied: `browser_run_code_unsafe` runs code in the server, and
+  `browser_file_upload` and `browser_drop` read local files. If a file chooser opens, no upload is possible and the
+  page waits for one; leave it with `browser_navigate` or `browser_close`.
 - Close the browser with `browser_close` when you are done.
 
 ## Files

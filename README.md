@@ -1124,6 +1124,18 @@ These are **not** detected by the scripts and must be checked by the reviewer (t
     `/proc/self/environ`, `cat`, `head`, `tail`, `grep` and `less` on it, `ls /proc`, and a shell glob
     (`/pr*/self/environ`) that names `/proc` without writing it. The rules are a backstop: the two app phases
     are the protection.
+- **The browser server's tools that reach past the page are denied.** The agents may use the `browser` server's
+  tools (`mcp__browser__*`), but not these three of `@playwright/mcp`:
+  - `browser_run_code_unsafe` runs JavaScript in the server's Node.js process, which has the agent step's
+    environment, the engine key included;
+  - `browser_file_upload` and `browser_drop` read local files into the page.
+
+  `settings/claude-settings.json` denies them as `mcp__browser__<tool>` and `settings/opencode-permissions.json` as
+  `browser_<tool>`. `tests/engine-permissions/check.py` checks that both engines refuse them and still run
+  `browser_snapshot` and `browser_evaluate`, and `tests/run-tests.sh` that no agent prompt names them. The server
+  itself blocks `file:` URLs and confines file paths to the workspace and its output folder. Its other tools act on
+  the page; `browser_evaluate` runs in the page, not in the server. Their `filename` options write the result
+  (screenshot, snapshot, evaluation, console or network log) to a file inside the workspace.
 - **Playwright's healer gets the same limits** (`healer: playwright`; see
   [Playwright's healer](#playwrights-healer-healer-playwright)). It may use only the tools its definition lists, and
   of its test MCP server only those. The server's other tools aren't offered, `browser_run_code_unsafe` among
@@ -1278,7 +1290,9 @@ These are **not** detected by the scripts and must be checked by the reviewer (t
     glob tools; `cat`, `head`, `tail`, `grep`, `less` and `ls` on `/proc`, also through a shell glob), and the
     agent must then still write its result; see [Security](#security). Playwright's healer, staged with
     `HEALER=playwright` and a stand-in test MCP server, must be able to use the tools it lists, and only those, and
-    must hit the same refusals. Skipped for an engine that isn't installed, unless `REQUIRE_ENGINES=1`.
+    must hit the same refusals. With a stand-in `browser` server, the platform's agents must be refused
+    `browser_run_code_unsafe`, `browser_file_upload` and `browser_drop`, and still run `browser_snapshot` and
+    `browser_evaluate`. Skipped for an engine that isn't installed, unless `REQUIRE_ENGINES=1`.
 - `.github/workflows/ci.yml` runs on every push and pull request:
   - `shellcheck` on the scripts;
   - `actionlint` on the workflows;

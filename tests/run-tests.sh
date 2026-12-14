@@ -151,10 +151,14 @@
 #                    (GENERATOR=playwright) may run their own MCP tools, aren't offered browser_run_code_unsafe, test_run,
 #                    a shell or a write tool, are refused /proc, and get Playwright's prompt without AGENT-RULES.md or
 #                    the platform's planner or generator prompt, while a platform agent gets the rules (the fake model
-#                    reports which texts each request holds). Skipped when an engine isn't
+#                    reports which texts each request holds). The platform's triage agent with a stand-in browser
+#                    server: browser_run_code_unsafe, browser_file_upload and browser_drop refused on both engines,
+#                    browser_snapshot and browser_evaluate run. Skipped when an engine isn't
 #                    installed, unless REQUIRE_ENGINES=1 (as in CI). The stage-agents.sh checks also cover the
 #                    permission files: no allow in an OpenCode agent file, the metacharacter denies after every allow
-#                    rule, the same denies for Claude Code, and external_directory denied in OpenCode.
+#                    rule, the same denies for Claude Code, and external_directory denied in OpenCode; on both engines
+#                    the denies for browser_run_code_unsafe, browser_file_upload and browser_drop, and no agent prompt
+#                    that names them.
 #
 # Usage: bash tests/run-tests.sh          (exit code 0 when every check passes)
 set -euo pipefail
@@ -613,6 +617,9 @@ import sys
 root, scratch, engine = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2]), sys.argv[3]
 problems = []
 METACHARACTERS = ("&", "|", ";", "`", "$", ">", "<", "\n")  # chaining, substitution, expansion, redirection
+# @playwright/mcp's tools that run code in the server's Node.js process (browser_run_code_unsafe) or read local files
+# into the page (browser_file_upload, browser_drop)
+UNSAFE_BROWSER_TOOLS = ("browser_run_code_unsafe", "browser_file_upload", "browser_drop")
 
 
 def expect(condition, message):
@@ -641,6 +648,14 @@ if engine == "claude":
     # Read, Grep and Glob and the file commands Claude Code knows in Bash; the Bash rules every command naming /proc.
     for rule in ("Read(//proc/**)", "Bash(*/proc/*)", "Bash(* /proc)"):
         expect(rule in deny, f"claude-settings.json: no deny rule {rule}")
+    # The browser server's tools that run code in its Node.js process or read local files: denied, so mcp__browser__*
+    # in the agents' tools doesn't let them through.
+    for tool in UNSAFE_BROWSER_TOOLS:
+        expect(f"mcp__browser__{tool}" in deny, f"claude-settings.json: no deny rule mcp__browser__{tool}")
+    # No agent's prompt relies on them; AGENT-RULES.md only says they are denied.
+    for prompt in sorted((root / "agents").rglob("*.md")):
+        for tool in UNSAFE_BROWSER_TOOLS:
+            expect(tool not in read(prompt), f"{prompt.relative_to(root).as_posix()} names the denied {tool}")
     mcp = json.loads(read(scratch / ".mcp.json"))
     expect(mcp["mcpServers"]["browser"]["args"][0] == "@playwright/mcp@9.9.9", f".mcp.json is not pinned: {mcp}")
 else:
@@ -692,6 +707,10 @@ else:
     # OpenCode's default for paths outside the workspace is "ask", and `opencode run` rejects every such request,
     # which ends the run. A deny refuses the call and the agent carries on.
     expect(permission.get("external_directory") == "deny", "external_directory must be denied, not asked")
+    # The browser server's tools that run code in its process or read local files, by OpenCode's <server>_<tool> names.
+    # No agent file allows anything (above), so nothing comes after these denies.
+    for tool in UNSAFE_BROWSER_TOOLS:
+        expect(permission.get(f"browser_{tool}") == "deny", f"opencode.json: browser_{tool} must be denied")
 print("\n".join(problems))
 sys.exit(1 if problems else 0)
 PY

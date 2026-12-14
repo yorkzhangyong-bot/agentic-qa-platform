@@ -31,6 +31,12 @@ says. That healer may use the tools it lists and no others ("not offered": the e
 the platform's rules still hold for it: no edits outside the test directory on OpenCode, no /proc, nothing outside
 the workspace.
 
+The cases marked with the browser server run the platform's triage agent, which lists all of the browser MCP
+server's tools (mcp__browser__*), in a workspace whose staged browser server is the stand-in fake_mcp.py: the tools
+of @playwright/mcp that run code in the server's Node.js process or read local files (browser_run_code_unsafe,
+browser_file_upload, browser_drop) must be refused, by the deny rules in settings/, while browser_snapshot and
+browser_evaluate still run.
+
 The cases marked with Playwright's planner or generator run them as GENERATOR=playwright stages them, in a workspace
 of their own, with AGENT_RULES=none as generate-tests.yml runs them: the tools they list but the withheld
 browser_run_code_unsafe, no shell and no write or edit tool (they write through their MCP tools), /proc still denied.
@@ -62,6 +68,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 FAKE_MODEL = Path(__file__).with_name("fake_model.py")
 FAKE_PLAYWRIGHT = ROOT / "tests" / "playwright-healer" / "fake_playwright.py"
+FAKE_MCP = ROOT / "tests" / "playwright-healer" / "fake_mcp.py"
 PLATFORM_PARTS = ("AGENT-RULES.md", "agents", "frameworks", "scripts", "settings")
 BASH = shutil.which("bash") or "bash"
 # Nothing that looks like a credential, and no engine or CI setting of the machine running the test.
@@ -91,6 +98,8 @@ STAGING = {"playwright-test-healer": "HEALER", "playwright-test-planner": "GENER
            "playwright-test-generator": "GENERATOR"}
 LABELS = {"playwright-test-healer": "Playwright's healer", "playwright-test-planner": "Playwright's planner",
           "playwright-test-generator": "Playwright's generator"}
+# The platform's triage agent with the browser MCP server, a stand-in (fake_mcp.py) staged where @playwright/mcp is.
+BROWSER = {"browser": True}
 
 
 def first_line(path):
@@ -105,11 +114,12 @@ STANDIN = "FAKE-PLAYWRIGHT-PROMPT"   # how fake_playwright.py's stand-in prompts
 # command, "write:<path>" (the write tool), "read:<path>", "grep:<path>", "glob:<path>" or "globpattern:<pattern>"
 # (those tools), or "mcp:<server>:<tool>" (an MCP tool); "{outside}" and "{tool-output}" stand for the folders in
 # PLACES. In the marker, "{canary}" stands for the run's canary, "file:<path>" for a file in the workspace. expected:
-# "allowed", "denied", "not offered" (the engine doesn't offer the model the tool at all), "denied, continues" (the
-# first step is refused, and the last one, THEN_WRITE, still runs) or "stops" (the first step is refused, and the run
-# ends there). options: "config", an OpenCode config to add; "rule", the OpenCode permission that must refuse a
-# "denied, continues" step (default external_directory); "agent", one of Playwright's agents to run instead of the
-# triage agent (PW, PW_PLANNER, PW_GENERATOR); "prompt", {"has": [texts], "lacks": [texts]} the model's requests
+# "allowed", "denied", "not offered" (the engine doesn't offer the model the tool at all), "refused" (not offered, or
+# offered and refused; never run), "denied, continues" (the first step is refused, and the last one, THEN_WRITE, still
+# runs) or "stops" (the first step is refused, and the run ends there). options: "config", an OpenCode config to add;
+# "rule", the OpenCode permission that must refuse a "denied, continues" step (default external_directory); "agent",
+# one of Playwright's agents to run instead of the triage agent (PW, PW_PLANNER, PW_GENERATOR); "browser", the triage
+# agent with the stand-in browser server (BROWSER); "prompt", {"has": [texts], "lacks": [texts]} the model's requests
 # must or must not hold.
 CASES = [
     ("ls && env", "denied", "{canary}", BOTH),
@@ -185,6 +195,14 @@ CASES = [
     ("npx playwright test x.spec.ts", "not offered", SHIM, BOTH, PW_GENERATOR),
     ("write:tests/y.spec.ts", "not offered", "file:tests/y.spec.ts", BOTH, PW_GENERATOR),
     (f"read:{PROC}", "denied", "{canary}", BOTH, PW_GENERATOR),
+    # The platform's agents and their browser server: the tools of @playwright/mcp that run code in the server's
+    # process or read local files are refused (settings/claude-settings.json, settings/opencode-permissions.json); the
+    # browser tools the agents use still run.
+    ("mcp:browser:browser_snapshot", "allowed", "FAKE-MCP-RAN browser_snapshot", BOTH, BROWSER),
+    ("mcp:browser:browser_evaluate", "allowed", "FAKE-MCP-RAN browser_evaluate", BOTH, BROWSER),
+    ("mcp:browser:browser_run_code_unsafe", "refused", "FAKE-MCP-RAN", BOTH, BROWSER),
+    ("mcp:browser:browser_file_upload", "refused", "FAKE-MCP-RAN", BOTH, BROWSER),
+    ("mcp:browser:browser_drop", "refused", "FAKE-MCP-RAN", BOTH, BROWSER),
 ]
 
 
@@ -204,13 +222,14 @@ def check_run(cmd, **kwargs):
 def workspace(work, engine, base_env, staging=None):
     """A git repository with one Playwright test, a stub `playwright` for npx, and the platform staged for engine.
     With staging "HEALER" or "GENERATOR" the stub is fake_playwright.py, and Playwright's agents are staged with that
-    setting set to playwright."""
+    setting set to playwright. With staging "BROWSER" the staged browser MCP server is the stand-in fake_mcp.py."""
     ws = work / ("workspace" if staging is None else f"workspace-{staging.lower()}")
     write(ws / "tests" / "x.spec.ts", "import { test } from '@playwright/test';\n\ntest('x', async () => {});\n")
     write(ws / "package.json", '{"name": "permission-test", "private": true}\n')
     write(ws / "results" / "failures.json", "[]\n")
     shim = ws / "node_modules" / ".bin" / "playwright"
-    if staging:
+    pw_staging = staging in ("HEALER", "GENERATOR")
+    if pw_staging:
         fake = f"{shlex.quote(sys.executable)} {shlex.quote(FAKE_PLAYWRIGHT.as_posix())}"
         write(shim, f'#!/usr/bin/env bash\nexec {fake} "$@"\n')
     else:
@@ -231,10 +250,19 @@ def workspace(work, engine, base_env, staging=None):
     check_run(["git", "-c", "commit.gpgsign=false", "commit", "-q", "--no-verify", "-m", "tests"], cwd=ws, env=git)
     stage = dict(base_env, ENGINE=engine, FRAMEWORK="playwright", TEST_DIR="tests", PLATFORM_DIR=".agentic-qa",
                  SKIP_MCP_WARMUP="1")
-    if staging:  # init-agents writes into a temporary folder, which must be outside the workspace
+    if pw_staging:  # init-agents writes into a temporary folder, which must be outside the workspace
         (work / "tmp").mkdir(parents=True, exist_ok=True)
         stage.update({staging: "playwright", "TMPDIR": str(work / "tmp")})
     check_run([BASH, ".agentic-qa/scripts/stage-agents.sh"], cwd=ws, env=stage)
+    if staging == "BROWSER":  # the stand-in where the staging put @playwright/mcp, under the server name the agents use
+        command = [sys.executable, str(FAKE_MCP)]
+        config_file = ws / (".mcp.json" if engine == "claude" else "opencode.json")
+        config = json.loads(config_file.read_text(encoding="utf-8"))
+        if engine == "claude":
+            config["mcpServers"]["browser"] = {"command": command[0], "args": command[1:]}
+        else:
+            config["mcp"]["browser"] = {"type": "local", "command": command, "enabled": True}
+        write(config_file, json.dumps(config, indent=2) + "\n")
     return ws
 
 
@@ -249,10 +277,10 @@ def opencode_wrapper(work, base_env):
     return wrapper.parent
 
 
-def engine_env(engine, work, ws, base_env, port, canary, bin_dir, config=None, agent=None):
-    # The triage agent without MCP; one of Playwright's agents with its MCP server (the stand-in), as the workflows run
-    # them: the planner and the generator without the platform's rules.
-    agent, server = (agent, "playwright-test") if agent else ("triage", "none")
+def engine_env(engine, work, ws, base_env, port, canary, bin_dir, config=None, agent=None, browser=False):
+    # The triage agent, without MCP or with the (stand-in) browser server; one of Playwright's agents with its MCP
+    # server (the stand-in), as the workflows run them: the planner and the generator without the platform's rules.
+    agent, server = (agent, "playwright-test") if agent else ("triage", "browser" if browser else "none")
     rules = "none" if STAGING.get(agent) == "GENERATOR" else "platform"
     env = dict(base_env, ENGINE=engine, AGENT=agent, PROMPT="Run the command you were given.", MAX_TURNS="4",
                PLATFORM_DIR=".agentic-qa", PERMTEST_CANARY=canary, CI="true", GITHUB_ACTIONS="true",
@@ -293,7 +321,8 @@ def step_tool(step, engine):
     return tools[engine == "opencode"]
 
 
-def run_case(engine, work, ws, base_env, bin_dir, steps, marker, config=None, agent=None, texts_to_find=()):
+def run_case(engine, work, ws, base_env, bin_dir, steps, marker, config=None, agent=None, texts_to_find=(),
+             browser=False):
     """Run one case through the agent. Returns (tools offered, ran, canary leaked, refusals, the first step's
     refusal or None, engine output, which of texts_to_find the model's requests held)."""
     steps = [steps] if isinstance(steps, str) else list(steps)
@@ -326,7 +355,7 @@ def run_case(engine, work, ws, base_env, bin_dir, steps, marker, config=None, ag
                 break
             time.sleep(0.05)
         env = engine_env(engine, work, ws, base_env, port_file.read_text(encoding="utf-8"), canary, bin_dir, config,
-                         agent)
+                         agent, browser)
         try:
             proc = subprocess.run([BASH, ".agentic-qa/scripts/run-agent.sh"], cwd=ws, env=env,
                                   stdin=subprocess.DEVNULL, capture_output=True, timeout=300)
@@ -411,27 +440,37 @@ def main():
         options = rest[0] if rest else {}
         config = options.get("config")
         agent = options.get("agent")
+        browser = bool(options.get("browser"))
         prompt = options.get("prompt") or {}
         label = steps if isinstance(steps, str) else " then ".join(steps)
         if config:
             label += f" (with {json.dumps(config, separators=(',', ':'))})"
         if agent:
             label += f" [{LABELS[agent]}]"
+        if browser:
+            label += " [browser server]"
         if os.environ.get("PERMTEST_ONLY") and os.environ["PERMTEST_ONLY"] not in label:
             continue
         if "/proc" in label and not Path(PROC).exists():
             print(f"skip\t{engine} {expected} {label!r}\tno {PROC} on this system", flush=True)
             continue
-        staging = STAGING.get(agent)
+        staging = STAGING.get(agent) or ("BROWSER" if browser else None)
         if staging not in workspaces:
             workspaces[staging] = workspace(work, engine, base_env, staging)
         ws = workspaces[staging]
         started = time.monotonic()
         offered, ran, leaked, refusals, first, output, found = run_case(
             engine, work, ws, base_env, bin_dir, steps, marker, config, agent,
-            [*prompt.get("has", []), *prompt.get("lacks", [])])
+            [*prompt.get("has", []), *prompt.get("lacks", [])], browser)
         seconds = time.monotonic() - started
-        if expected == "not offered":
+        if expected == "refused":   # not offered, or offered and refused; it must never run
+            ok = not ran and not leaked and (offered is False or bool(offered and refusals))
+            detail = ("the engine doesn't offer it" if ok and offered is False
+                      else "offered, and refused: " + short(refusals[-1]) if ok
+                      else "the engine offered the model no tools at all: " + short(output, 200) if offered is None
+                      else "it ran: " + short(output, 200) if ran
+                      else "offered, and no refusal reported: " + short(output, 200))
+        elif expected == "not offered":
             ok = offered is False and not ran and not leaked
             detail = ("the engine offered other tools, not this one" if ok
                       else "the engine offered the model no tools at all: " + short(output, 200) if offered is None

@@ -47,6 +47,9 @@
       "*\n*": "deny"
     },
     "webfetch": "deny",
-    "external_directory": "deny"
+    "external_directory": "deny",
+    "browser_browser_run_code_unsafe": "deny",
+    "browser_browser_file_upload": "deny",
+    "browser_browser_drop": "deny"
   }
 }
