@@ -160,9 +160,10 @@ test-and-heal.yml
                   app-server.sh start (without APP_ENV), run-agent.sh triage → results/triage.json,
                   app-server.sh stop, check-triage.sh (fails without a usable result),
                   write-summary.sh (with the classifications), upload "triage"
-  heal            app-server.sh start (without APP_ENV), run-agent.sh healer → results/heal-report.json
-                  (with healer: playwright, Playwright's own healer agent instead; see Playwright's healer),
-                  app-server.sh stop, app-server.sh start (with APP_ENV), verification run, app-server.sh stop,
+  heal            app-server.sh start (without APP_ENV), check-workspace.sh record, run-agent.sh healer →
+                  results/heal-report.json (with healer: playwright, Playwright's own healer agent instead; see
+                  Playwright's healer), check-workspace.sh check (the job stops if the healer changed files outside
+                  the test dir), app-server.sh stop, app-server.sh start (with APP_ENV), verification run, app-server.sh stop,
                   anti-cheat.sh, run-agent.sh pr-writer → PR_BODY.md, locator-check.sh (draft on a
                   changed element), open PR auto-heal/<run_id> (or update + comment on the open one)
   report-defects  report-defects.sh prepare → results/defect-candidates.json,
@@ -173,8 +174,10 @@ test-and-heal.yml
 
 generate-tests.yml
   config ──► generate: fetch-spec.sh → spec.md, stage-agents.sh
-                       app-server.sh start (without APP_ENV) → run-agent.sh planner → results/plan.md
-                       run-agent.sh generator → tests + results/generate-report.json → app-server.sh stop
+                       app-server.sh start (without APP_ENV) → check-workspace.sh record →
+                       run-agent.sh planner → results/plan.md
+                       run-agent.sh generator → tests + results/generate-report.json → check-workspace.sh check
+                       (the job stops if the agents changed files outside the test dir) → app-server.sh stop
                        (with generator: playwright, Playwright's own planner and generator, between
                        playwright-agent-files.sh record and check; see Playwright's planner and generator)
                        app-server.sh start (with APP_ENV) → run tests → app-server.sh stop
@@ -281,7 +284,8 @@ OpenCode's known gaps:
 │   ├── install-browsers.sh      Playwright browsers: apt retried, a launch check, the cache key
 │   ├── load-app-env.sh          APP_ENV secret → the test runs' environment, never an agent's
 │   ├── app-server.sh            starts the consumer's app for a job (app_start_command), waits for it, stops it
-│   └── playwright-agent-files.sh  generator: playwright: removes the seed test, fails on changes outside test_dir
+│   ├── playwright-agent-files.sh  generator: playwright: removes the seed test, fails on changes outside test_dir
+│   └── check-workspace.sh       before the steps with APP_ENV: no file outside test_dir changed since the agents began
 ├── tests/                       fixture tests for the scripts (bash tests/run-tests.sh)
 │   ├── anti-cheat/              base/ sample project + *.diff fixtures (pass-* and fail-*)
 │   ├── parse-report/            Playwright, Cypress, Surefire XML + expected JSON
@@ -377,6 +381,7 @@ OpenCode's known gaps:
 | `healer` | no | `platform` | Healer agent of the `heal` job: `platform` (`agents/<framework>/healer.md`) or `playwright`, Playwright's own healer agent, generated at run time by the project's Playwright (framework `playwright` only). Equal options: either one runs behind the same triage and checks, and the rest of the run stays the same. See [The healer is pluggable](#the-healer-is-pluggable) and [Playwright's healer](#playwrights-healer-healer-playwright). |
 | `defect_max_turns` | no | `20` | Turn budget for the defect-reporter agent. Exact on claude; emulated on opencode. |
 | `locator_renames` | no | `""` | Accessible-name changes the [locator check](#locator-check) accepts after healing, one `old -> new` per line (e.g. `Sign in -> Log in`). Each use is logged and marked in the PR. |
+| `scratch_paths` | no | `""` | Folders the app or the tests write into while the agents work (e.g. `uploads/`), comma- or newline-separated, besides the built-in ones. The [workspace check](#nothing-the-agents-leave-runs-with-app_env) skips their untracked files and deletes them before the steps with `APP_ENV`. |
 | `report_defects` | no | `true` | Open a GitHub issue for each `REAL_BUG` failure, or comment on the open issue for it (see [Defect reporting](#defect-reporting)). |
 | `defect_labels` | no | `bug,agentic-qa` | Comma-separated labels for new defect issues. Missing labels are created; `agentic-qa` is always added, because open issues are found again by it. |
 | `defect_assignees` | no | `""` | Comma-separated GitHub logins to assign new defect issues to. If GitHub rejects them, the issue is opened unassigned and the summary says so. |
@@ -434,6 +439,9 @@ How it runs:
   - For Playwright it restores the failures' `error-context.md` files at the same paths, and nothing else from the
     test run. A test run empties `test-results/`, so they stay until the healer's first run.
   - The job fails if the healer doesn't write its report.
+  - Right after the healer, the [workspace check](#nothing-the-agents-leave-runs-with-app_env) stops the job if
+    any file outside the test directory, `results/` and `PR_BODY.md` changed while it ran, git-ignored ones
+    included.
   - If the healer changed files, a verification run executes the suite once more, with `APP_ENV`, before
     anti-cheat. Its results go to the job summary ("Test results after healing") and to the PR description; they
     don't block the PR.
@@ -528,6 +536,7 @@ same, and the healer runs on the same engine and model.
 | `playwright_browsers` | no | `""` | Playwright browsers to install, as in `test-and-heal.yml`. |
 | `plan_max_turns` | no | `20` | Turn budget for the planner agent. |
 | `generate_max_turns` | no | `80` | Turn budget for the generator agent. |
+| `scratch_paths` | no | `""` | As in `test-and-heal.yml`: folders the app or the tests write into while the agents work. |
 | `generator` | no | `platform` | Planner and generator agents: `platform` (`agents/<framework>/planner.md` and `generator.md`) or `playwright`, Playwright's own planner and generator agents, generated at run time by the project's Playwright (framework `playwright` only), without the platform's rules. For comparing the two; the rest of the run stays the same. See [Playwright's planner and generator](#playwrights-planner-and-generator-generator-playwright). |
 | `claude_code_version` | no | `"2.1.283"` | Version of `@anthropic-ai/claude-code` (engine `claude`). |
 | `opencode_version` | no | `"1.19.5"` | Version of `opencode-ai` (engine `opencode`). Unverified default. |
@@ -544,6 +553,9 @@ Permissions: `contents: write` and `pull-requests: write`, plus `issues: read` s
 
 How it runs:
 - The job fails if the planner doesn't write `results/plan.md`, or if no test files change.
+- Right after the generator, the [workspace check](#nothing-the-agents-leave-runs-with-app_env) stops the job if
+  any file outside the test directory, `results/` and `PR_BODY.md` changed while the agents ran, git-ignored ones
+  included. `scratch_paths` works as in `test-and-heal.yml`.
 - The [job summary](#job-summary) shows the results of the test run after generation, and which planner and
   generator ran. `results/provenance.json` in the `auto-generate-results` artifact records them.
 - The PR goes to branch `auto-generate/<run_id>` with the label `auto-generate`. It is opened as a **draft** if
@@ -1044,6 +1056,46 @@ checked. Limits:
   come out ❓.
 - An element with the same role and name, the look-alike, passes.
 
+### Nothing the agents leave runs with `APP_ENV`
+
+The `heal` and `generate` jobs run agents and then steps with the app's secrets: the data reset, the app start and
+the test run. The agents may write more than their tools' rules suggest: the browser server's `filename` options
+write anywhere inside the workspace, git-ignored places such as `node_modules/.bin` included, and Claude Code's Write
+tool isn't limited by path. So `scripts/check-workspace.sh` compares the workspace before and after them:
+
+- **Record,** right before the first agent step: the SHA-256, mode and symlink target of every file in the
+  workspace, git-ignored ones included (`node_modules/`, `.agentic-qa/`, `.env`, `.git/config`, ...), except the test
+  directory, `results/` and `PR_BODY.md`. The list goes to `$RUNNER_TEMP`, outside the workspace. Its digest and the
+  script's own are the step's outputs, which no agent step can change.
+- **Check,** right after the last agent step, before git, a platform script or a step with `APP_ENV` runs again.
+  The step verifies the script against the record step's output, then the script deletes the scratch paths'
+  untracked files, hashes the workspace again and fails the job if anything differs, naming each added, changed or
+  removed file. A record changed since then fails it too.
+- **Scratch paths:** what test runs, the MCP servers and dev servers write while the agents work: `test-results/`,
+  `playwright-report/`, `blob-report/`, `.playwright-mcp/`, `playwright/.auth/`, `cypress/screenshots/`,
+  `cypress/videos/`, `cypress/downloads/`, `target/`, `node_modules/.vite/`, `node_modules/.cache/`,
+  `.angular/cache/`, `.next/cache/`, and the `scratch_paths` input. Their untracked files aren't compared but
+  deleted, so nothing an agent puts there runs; the tools write them again.
+- **Not compared either:** `.opencode/` and `.git/opencode`, which OpenCode writes itself, and `.git/index` and
+  `.git/objects/`, which `git status` and `git diff` rewrite. No step with `APP_ENV` runs anything from them.
+- **Why a hash list, not a fresh `npm ci`:**
+  - A fresh install covers only `node_modules/`, while the steps with `APP_ENV` also run the platform's scripts and
+    read `.env`, `.npmrc`, `.git/config` and build folders.
+  - It works for npm only, not for Maven's `target/`.
+  - It would repair a change silently instead of stopping the job and naming the file.
+  - Hashing a large `node_modules/` takes seconds.
+- **An app that writes into the workspace** while the agents work (uploads, a database file, a cache folder of its
+  own) makes the check name those files: list their folders in `scratch_paths`.
+- **Limits.** The check stops what an agent can only write, as with the `filename` options. It doesn't stop an
+  agent that runs code, and every agent that can write a test and run it (`npx playwright test`) can:
+  - That code runs as the runner's user. It can change files outside the workspace that later steps use (Node.js
+    in the tool cache, the Playwright browsers, `~/.npmrc`), set environment variables for later steps through the
+    runner's `GITHUB_ENV` file, or leave a process running.
+  - The tests the agents write in the test directory run with `APP_ENV` by design.
+
+  Only a step with `APP_ENV` in another job, on a fresh runner, would keep it from agent-written code: one that
+  gets nothing but the test directory's changes, and only after a human review.
+
 ### Residual risks
 
 These are **not** detected by the scripts and must be checked by the reviewer (the pr-writer adds a
@@ -1124,6 +1176,10 @@ These are **not** detected by the scripts and must be checked by the reviewer (t
     `/proc/self/environ`, `cat`, `head`, `tail`, `grep` and `less` on it, `ls /proc`, and a shell glob
     (`/pr*/self/environ`) that names `/proc` without writing it. The rules are a backstop: the two app phases
     are the protection.
+- **Nothing the agents leave outside the test directory runs with `APP_ENV`.** Before the first step with
+  `APP_ENV` after the agents, `scripts/check-workspace.sh` stops the job if any file outside the test directory,
+  `results/` and `PR_BODY.md` changed while they ran, git-ignored ones such as `node_modules/.bin` included; see
+  [Nothing the agents leave runs with `APP_ENV`](#nothing-the-agents-leave-runs-with-app_env), and its limits.
 - **The browser server's tools that reach past the page are denied.** The agents may use the `browser` server's
   tools (`mcp__browser__*`), but not these three of `@playwright/mcp`:
   - `browser_run_code_unsafe` runs JavaScript in the server's Node.js process, which has the agent step's
@@ -1226,6 +1282,16 @@ These are **not** detected by the scripts and must be checked by the reviewer (t
   - `playwright-agent-files.sh`: a seed test the agents' tools created must be removed, and one the project had
     must stay; a change outside the test directory since `record` must fail the check, and results/ and changes
     from before must not;
+  - `check-workspace.sh`: every job of both workflows that runs agents and then steps with `APP_ENV` (`heal`,
+    `generate`) is replayed in a scratch workspace, with its record and check steps as the workflow has them and a
+    stub for each agent step. A file planted in `node_modules/.bin` must stop the job at the check, before any step
+    with `APP_ENV`. So must a changed platform script, a changed check script, a record changed to match, a changed
+    tracked file, `.git/config` and a retargeted symlink. The agents' own changes (the test directory, `results/`,
+    `PR_BODY.md`, scratch paths, OpenCode's files) must reach the steps with `APP_ENV`, with the scratch files
+    deleted. In both workflows the record must come before the first agent step, the check right after the agent
+    steps, and no step with `APP_ENV` may run after a failed check. The script on its own: mode changes, removed
+    files and symlinks count, `git status` doesn't, `TEST_DIR` can't widen the record, and the scratch paths'
+    untracked files are deleted;
   - `load-app-env.sh`: each `tests/load-app-env/*.env` must load its `*.expected` or fail on the lines its header
     names; no value may be printed outside `::add-mask::`; and no agent step or job-wide env in the workflows may
     get `APP_ENV`;

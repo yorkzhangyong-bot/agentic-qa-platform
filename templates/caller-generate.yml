@@ -27,6 +27,7 @@ jobs:
       # app_reset_command: npm run db:seed
       # engine: opencode    # default claude; opencode needs one of the provider keys below
       # generator: playwright   # default platform: Playwright's own planner and generator agents (framework playwright), to compare
+      # scratch_paths: uploads/   # folders the app writes while the agents work; deleted before the steps with APP_ENV
     secrets:
       ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
       # DEEPSEEK_API_KEY: ${{ secrets.DEEPSEEK_API_KEY }}

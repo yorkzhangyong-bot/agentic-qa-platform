@@ -84,6 +84,10 @@ on:
         description: Accessible-name changes the locator check accepts after healing, one "old -> new" per line (e.g. "Sign in -> Log in"). Each use is logged and marked in the pull request. Empty accepts none.
         type: string
         default: ""
+      scratch_paths:
+        description: Folders the app or the tests write into while the healer works (e.g. uploads/), comma- or newline-separated, besides the built-in ones (test-results/, playwright/.auth/, node_modules/.vite/, .angular/cache/, ...). The workspace check before the steps with APP_ENV skips their untracked files and deletes them first, so nothing put there runs with APP_ENV.
+        type: string
+        default: ""
       report_defects:
         description: Open a GitHub issue for each REAL_BUG failure, or comment on the open issue for it. The caller must grant issues write either way.
         type: boolean
@@ -832,6 +836,16 @@ jobs:
           APP_READY_TIMEOUT: ${{ inputs.app_ready_timeout }}
         run: bash "$PLATFORM_DIR/scripts/app-server.sh" start
 
+      # Every file outside the test directory, results/ and PR_BODY.md, git-ignored ones included, as it is before the
+      # first agent step, for the check before the steps with APP_ENV (scripts/check-workspace.sh). The record's digest
+      # and the script's are kept as this step's outputs, out of the agents' reach.
+      - name: Record the workspace before the agents
+        id: workspace
+        env:
+          WORKSPACE_RECORD: ${{ runner.temp }}/workspace-record.json
+          SCRATCH_PATHS: ${{ inputs.scratch_paths }}
+        run: bash "$PLATFORM_DIR/scripts/check-workspace.sh" record
+
       # healer: playwright runs Playwright's healer (playwright-test-healer) with the tools of its test MCP server
       # (playwright-test) that it lists. It gets the same task, but its instructions know nothing of
       # results/heal-report.json, which the pr-writer and the verdict read, so its task says what goes in it.
@@ -861,6 +875,22 @@ jobs:
         run: |
           if [ "$HEALER" = playwright ]; then PROMPT="$PLAYWRIGHT_HEALER_PROMPT"; fi
           bash "$PLATFORM_DIR/scripts/run-agent.sh"
+
+      # Before git, a platform script or a step with APP_ENV runs again: the agents may have written anywhere in the
+      # workspace, git-ignored places too (the browser server's filename options), and the steps with APP_ENV would run
+      # what they put there. The script itself is checked against the record step's output first.
+      - name: Check the workspace before the steps with APP_ENV
+        env:
+          WORKSPACE_RECORD: ${{ runner.temp }}/workspace-record.json
+          WORKSPACE_DIGEST: ${{ steps.workspace.outputs.digest }}
+          WORKSPACE_SCRIPT: ${{ steps.workspace.outputs.script }}
+        run: |
+          script="$PLATFORM_DIR/scripts/check-workspace.sh"
+          if [ "$(sha256sum "$script" | cut -d ' ' -f 1)" != "$WORKSPACE_SCRIPT" ]; then
+            echo "::error title=Workspace check::$script changed while the agents ran, so it can't check the workspace; the job stops before the steps with APP_ENV."
+            exit 1
+          fi
+          bash "$script" check
 
       - name: Stop the app the healer used
         if: always() && inputs.app_start_command != ''
