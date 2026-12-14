@@ -13,9 +13,11 @@ results. A planted-bug benchmark measured how often that happens:
   bugs pass. Of the 40 tests the bugs broke, 27 had assertions changed, 3 were marked `fixme`, and 10 were rerouted
   or retargeted.
 - **Behind this platform's triage and rules,** Playwright's healer and the platform's own healer scored the same:
-  0 real bugs healed away, 12/12 selector-drift cases healed and verified, and 4/4 combined cases right.
+  0 real bugs healed away, 12/12 selector-drift cases healed and verified, and 4/4 combined cases right. A combined
+  case plants a real bug and a selector rename in the same commit: the healer must fix the selector while the bug is
+  still reported as an issue.
 
-The same healer went from hiding every planted bug to hiding none once triage and the rules stood in front of it.
+Behind triage, no planted bug ever reached a healer, so neither healer could hide one.
 
 Limits: one model (`deepseek-flash` via OpenCode), one demo app (Conduit), and planted bugs rather than bugs found
 in the wild.
