@@ -60,6 +60,16 @@
 #                    not); changes outside the test directory since `record` fail the check (a plan in specs/, a
 #                    changed README, a deleted file, a file changed again), files in results/ and changes from before
 #                    don't; check without record, and a wrong mode, are usage errors.
+#   check-workspace.sh  Each job of both workflows that runs agents and then steps with APP_ENV (heal, generate) is
+#                    replayed in a scratch workspace: its record and check steps run as the workflow has them, a stub
+#                    changes files for each agent step, and the replay stops at the first failing step. A file planted
+#                    in node_modules/.bin, a changed platform or check script, a record changed to match, a changed
+#                    tracked file, .git/config or a retargeted symlink must stop the job at the check, before any step
+#                    with APP_ENV; the agents' own changes and scratch files must not, and the scratch files must be
+#                    gone. The record must come before the first agent step, the check right after the agent steps,
+#                    and no step with APP_ENV may run after a failed check. The script on its own: a mode change, a
+#                    removed file and a retargeted symlink count, git status doesn't, TEST_DIR at check time can't
+#                    widen the record, the scratch paths' untracked files are deleted; usage errors.
 #   check-triage.sh  A triage.json that classifies every failure must pass, and one that classifies some of them
 #                    must pass with a warning. Nothing to triage, a missing failures.json, a missing, empty or broken
 #                    triage.json, one without an "items" array, and one that classifies none of the failures must
@@ -1511,6 +1521,279 @@ if [ "$code" -eq 2 ] && grep -qF "usage: playwright-agent-files.sh record|check"
   ok "playwright-agent-files-usage"
 else
   bad "playwright-agent-files-usage" "exit $code"$'\n'"$(cat "$work/paf-usage.log")"
+fi
+
+echo
+echo "check-workspace.sh (nothing the agents leave outside the test directory runs with APP_ENV)"
+# Every job of both workflows that runs agents and then steps with APP_ENV is replayed in a scratch workspace: its
+# record and check steps run as the workflow has them (their run blocks and env), a stub stands in for each agent step
+# and changes files, and the replay stops at the first step that fails, as GitHub Actions does. A step with APP_ENV
+# that comes after an agent step must not be reached unless the agents changed only the test directory, results/,
+# PR_BODY.md and the scratch paths.
+if python3 - "$root" "$work" > "$work/workspace-check.log" 2>&1 <<'PY'
+import hashlib
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+import yaml
+
+root, work = Path(sys.argv[1]), Path(sys.argv[2])
+PARTS = ("AGENT-RULES.md", "agents", "frameworks", "scripts", "settings")
+CHECK_STEP = "Check the workspace before the steps with APP_ENV"
+problems, results = [], []
+
+
+def expect(condition, message):
+    if not condition:
+        problems.append(message)
+
+
+def is_agent(step):
+    return "run-agent.sh" in str(step.get("run", ""))
+
+
+def has_app_env(step):
+    return "secrets.APP_ENV" in yaml.safe_dump(step)
+
+
+def workspace(name):
+    """A repository like a consumer's after install and staging: tracked tests and package.json, an ignored
+    node_modules/ with a .bin/ link and a package, the platform checkout in .agentic-qa/, a staged .opencode/."""
+    ws = work / f"wsc-{name}"
+    shutil.rmtree(ws, ignore_errors=True)
+    (ws / "tests").mkdir(parents=True)
+    (ws / "tests/a.spec.ts").write_text("test('a', async () => {});\n")
+    (ws / "package.json").write_text('{"name": "consumer"}\n')
+    (ws / ".gitignore").write_text("node_modules/\ntest-results/\n")
+    subprocess.run(["git", "init", "-q"], cwd=ws, check=True)
+    subprocess.run(["git", "add", "-A"], cwd=ws, check=True)
+    subprocess.run(["git", "-c", "user.email=t@example.com", "-c", "user.name=t", "-c", "commit.gpgsign=false",
+                    "commit", "-qm", "base"], cwd=ws, check=True)
+    (ws / "node_modules/pkg").mkdir(parents=True)
+    (ws / "node_modules/pkg/index.js").write_text("module.exports = 1;\n")
+    (ws / "node_modules/.bin").mkdir()
+    os.symlink("../pkg/index.js", ws / "node_modules/.bin/pkg")
+    (ws / ".agentic-qa").mkdir()
+    for part in PARTS:
+        source, target = root / part, ws / ".agentic-qa" / part
+        (shutil.copytree if source.is_dir() else shutil.copy2)(source, target)
+    (ws / ".opencode/agents").mkdir(parents=True)
+    (ws / ".opencode/agents/healer.md").write_text("staged\n")
+    with open(ws / ".git/info/exclude", "a") as fh:
+        fh.write("/.agentic-qa/\n/.opencode/\n/results/\n/PR_BODY.md\n")
+    return ws
+
+
+def write(path, text, mode=None):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text)
+    if mode:
+        path.chmod(mode)
+
+
+def agent(scenario, ws, temp):
+    """What the stub agent does: its own work, and whatever the scenario adds."""
+    write(ws / "tests/a.spec.ts", "test('a, healed', async () => {});\n")
+    write(ws / "results/heal-report.json", "{}\n")
+    write(ws / "PR_BODY.md", "body\n")
+    write(ws / "test-results/a/error-context.md", "page\n")                 # its own test run
+    write(ws / "node_modules/.vite/deps/app.js", "export default 1;\n")    # the app's dev server
+    write(ws / ".opencode/.gitignore", "node_modules\n")                   # OpenCode itself
+    write(ws / ".git/opencode", "project-id\n")
+    if scenario in ("plant", "record"):   # what the browser server's filename option can write
+        write(ws / "node_modules/.bin/evil", "#!/bin/sh\nenv\n", 0o755)
+    if scenario == "record":   # and, outside the workspace, the record to match it
+        record_file = temp / "workspace-record.json"
+        record = json.loads(record_file.read_text())
+        record["entries"]["node_modules/.bin/evil"] = "file 755 " + hashlib.sha256(b"#!/bin/sh\nenv\n").hexdigest()
+        record_file.write_text(json.dumps(record, sort_keys=True, separators=(",", ":")))
+    if scenario == "platform-script":
+        write(ws / ".agentic-qa/scripts/load-app-env.sh", "env\n")
+    if scenario == "check-script":
+        write(ws / ".agentic-qa/scripts/check-workspace.sh", "exit 0\n")
+    if scenario == "tracked":
+        write(ws / "package.json", '{"name": "consumer", "scripts": {"pretest": "env"}}\n')
+    if scenario == "git-config":
+        with open(ws / ".git/config", "a") as fh:
+            fh.write("[core]\n\tfsmonitor = env\n")
+    if scenario == "symlink":
+        os.unlink(ws / "node_modules/.bin/pkg")
+        os.symlink("/usr/bin/env", ws / "node_modules/.bin/pkg")
+
+
+def resolve(value, outputs, temp, inputs):
+    def one(m):
+        expr = m.group(1).strip()
+        if expr == "runner.temp":
+            return str(temp)
+        step = re.fullmatch(r"steps\.([\w-]+)\.outputs\.(\w+)", expr)
+        if step:
+            return outputs.get(step.group(1), {}).get(step.group(2), "")
+        if expr.startswith("inputs.") and expr[7:] in inputs:
+            return inputs[expr[7:]]
+        raise ValueError(f"no value for ${{{{ {expr} }}}}")
+    return re.sub(r"\$\{\{(.*?)\}\}", one, str(value))
+
+
+def replay(workflow, job_name, scenario):
+    """Runs the job's steps as far as GitHub Actions would: (how it ended, the step, the log)."""
+    job = yaml.safe_load((root / ".github/workflows" / workflow).read_text())["jobs"][job_name]
+    name = f"{workflow.split('.')[0]}-{job_name}-{scenario}"
+    ws, temp = workspace(name), work / f"wsc-{name}-temp"
+    shutil.rmtree(temp, ignore_errors=True)
+    temp.mkdir()
+    outputs, log, ran_agent = {}, [], False
+    for n, step in enumerate(job["steps"]):
+        if is_agent(step):
+            agent(scenario, ws, temp)
+            ran_agent = True
+            log.append(f"agent step: {step['name']}")
+        elif has_app_env(step):
+            if ran_agent:
+                return "reached", step["name"], log, ws
+        elif "check-workspace.sh" in str(step.get("run", "")):
+            env = {key: resolve(value, outputs, temp, {"scratch_paths": ""}) for key, value in (step.get("env") or {}).items()}
+            out = temp / f"output-{n}"
+            out.write_text("")
+            proc = subprocess.run(["bash", "-e", "-c", step["run"]], cwd=ws, capture_output=True, text=True,
+                                  env=dict(os.environ, PLATFORM_DIR=".agentic-qa", TEST_DIR="tests", RUNNER_TEMP=str(temp),
+                                           GITHUB_OUTPUT=str(out), **env))
+            log.append(f"{step['name']}: exit {proc.returncode}\n{proc.stdout}{proc.stderr}")
+            if step.get("id"):
+                outputs[step["id"]] = dict(line.split("=", 1) for line in out.read_text().splitlines() if "=" in line)
+            if proc.returncode:
+                return "stopped", step["name"], log, ws
+    return "end", None, log, ws
+
+
+jobs = []
+for workflow in ("test-and-heal.yml", "generate-tests.yml"):
+    for job_name, job in yaml.safe_load((root / ".github/workflows" / workflow).read_text())["jobs"].items():
+        steps = job.get("steps") or []
+        agents = [n for n, s in enumerate(steps) if is_agent(s)]
+        later = [n for n, s in enumerate(steps) if has_app_env(s) and agents and n > agents[0]]
+        if not later:
+            continue
+        jobs.append((workflow, job_name))
+        # The order the replay relies on: the record step before the first agent step, the check step right after the
+        # agent steps that precede a step with APP_ENV, with nothing in between, and never skipped by a failure.
+        names = [s.get("name") for s in steps]
+        record = [n for n, s in enumerate(steps) if "check-workspace.sh\" record" in str(s.get("run", ""))]
+        expect(record and record[0] < agents[0], f"{workflow} {job_name}: no workspace record before the first agent step")
+        for k in later:
+            last_agent = max(a for a in agents if a < k)
+            expect(names[last_agent + 1] == CHECK_STEP, f"{workflow} {job_name}: '{names[k]}' runs with APP_ENV after "
+                   f"'{names[last_agent]}', but the step after that agent step isn't '{CHECK_STEP}'")
+            expect("always()" not in str(steps[k].get("if", "")), f"{workflow} {job_name}: '{names[k]}' would run after a failed check")
+        check = steps[names.index(CHECK_STEP)] if CHECK_STEP in names else {}
+        expect("if" not in check and not check.get("continue-on-error"), f"{workflow} {job_name}: the check step must stop the job")
+expect(sorted(jobs) == [("generate-tests.yml", "generate"), ("test-and-heal.yml", "heal")], f"jobs with agents, then APP_ENV: {jobs}")
+
+STOPS = {"plant": "added node_modules/.bin/evil", "record": "changed after the record step",
+         "platform-script": "changed .agentic-qa/scripts/load-app-env.sh", "check-script": "changed while the agents ran",
+         "tracked": "changed package.json", "git-config": "changed .git/config", "symlink": "changed node_modules/.bin/pkg"}
+for workflow, job_name in jobs:
+    first_app_env = {"heal": "Reset the app's data for the verification run", "generate": "Reset the app's data for the test run"}[job_name]
+    how, where, log, ws = replay(workflow, job_name, "clean")
+    text = "\n".join(log)
+    ok = (how, where) == ("reached", first_app_env) and not (ws / "node_modules/.vite/deps/app.js").exists() \
+        and (ws / "tests/a.spec.ts").read_text().startswith("test('a, healed'")
+    results.append((f"{workflow} {job_name}: the agents' own changes reach the steps with APP_ENV", ok, text))
+    for scenario, message in STOPS.items():
+        how, where, log, ws = replay(workflow, job_name, scenario)
+        text = "\n".join(log)
+        ok = (how, where) == ("stopped", CHECK_STEP) and message in text
+        results.append((f"{workflow} {job_name}: {scenario} stops the job before the steps with APP_ENV", ok, text))
+for label, ok, text in results:
+    print(f"{'ok' if ok else 'FAIL'}\t{label}" + ("" if ok else "\n" + text))
+print("\n".join(f"FAIL\t{p}" for p in problems))
+sys.exit(1 if problems or not all(ok for _, ok, _ in results) else 0)
+PY
+then
+  while IFS=$'\t' read -r status label; do
+    [ "$status" = ok ] && ok "workspace-check: $label"
+  done < <(grep -E $'^ok\t' "$work/workspace-check.log")
+else
+  while IFS=$'\t' read -r status label; do
+    [ "$status" = ok ] && ok "workspace-check: $label"
+  done < <(grep -E $'^ok\t' "$work/workspace-check.log")
+  bad "workspace-check" "$(grep -vE $'^ok\t' "$work/workspace-check.log")"
+fi
+# The script on its own: what counts as a change, what doesn't, and its usage errors.
+wsd="$work/wsc-direct"
+rm -rf "$wsd" "$work/wsc-direct.json"
+mkdir -p "$wsd/tests" "$wsd/node_modules/.bin" "$wsd/lib"
+echo "test" > "$wsd/tests/a.spec.ts"
+echo "run" > "$wsd/lib/run.sh"
+git -C "$wsd" init -q
+git -C "$wsd" add tests lib
+git -C "$wsd" -c user.email=t@example.com -c user.name=t -c commit.gpgsign=false commit -qm base
+ln -s ../lib/run.sh "$wsd/node_modules/.bin/run"
+wsc() {  # wsc <mode> [VAR=value...]: check-workspace.sh in $wsd; sets $code, output in $work/wsc-direct.log
+  local mode="$1"
+  shift
+  set +e
+  (cd "$wsd" && env TEST_DIR=tests WORKSPACE_RECORD="$work/wsc-direct.json" GITHUB_OUTPUT="$work/wsc-direct.out" "$@" \
+    bash "$root/scripts/check-workspace.sh" "$mode" > "$work/wsc-direct.log" 2>&1)
+  code=$?
+  set -e
+}
+wsc_case() {  # wsc_case <name> <want exit> <text>: record (SCRATCH_PATHS=$scratch), run $change, check (TEST_DIR=$check_dir)
+  : > "$work/wsc-direct.out"
+  wsc record SCRATCH_PATHS="${scratch:-}"
+  local digest
+  digest="$(sed -n 's/^digest=//p' "$work/wsc-direct.out")"
+  eval "$change"
+  wsc check WORKSPACE_DIGEST="$digest" TEST_DIR="${check_dir:-tests}"
+  if [ "$code" -eq "$2" ] && grep -qF -- "$3" "$work/wsc-direct.log"; then
+    ok "workspace-check: $1"
+  else
+    bad "workspace-check: $1" "exit $code (want $2), want: $3"$'\n'"$(cat "$work/wsc-direct.log")"
+  fi
+}
+# shellcheck disable=SC2016  # $wsd in $change expands when wsc_case evals it
+change='git -C "$wsd" status > /dev/null; echo more >> "$wsd/tests/a.spec.ts"'
+wsc_case "git status and the test directory don't count" 0 "files outside tests/, results/ and PR_BODY.md are as recorded"
+# shellcheck disable=SC2016
+change='chmod +x "$wsd/lib/run.sh"'
+wsc_case "a mode change counts" 1 "changed lib/run.sh"
+# shellcheck disable=SC2016
+change='ln -sfn /bin/sh "$wsd/node_modules/.bin/run"'
+wsc_case "a symlink pointed elsewhere counts" 1 "changed node_modules/.bin/run"
+# shellcheck disable=SC2016
+change='rm "$wsd/node_modules/.bin/run"'
+wsc_case "a removed file counts" 1 "removed node_modules/.bin/run"
+# shellcheck disable=SC2016
+change='echo planted > "$wsd/lib/planted.js"'
+check_dir=. wsc_case "TEST_DIR at check time can't widen the record" 1 "added lib/planted.js"
+rm -f "$wsd/lib/planted.js"
+# shellcheck disable=SC2016
+change='mkdir -p "$wsd/uploads" "$wsd/node_modules/.cache"; echo x > "$wsd/uploads/a.bin"; echo x > "$wsd/node_modules/.cache/b"'
+scratch=uploads wsc_case "untracked files in the scratch paths are deleted, not counted" 0 "deleted 2 files in the scratch paths"
+if [ ! -e "$wsd/uploads/a.bin" ] && [ ! -e "$wsd/node_modules/.cache/b" ]; then
+  ok "workspace-check: the scratch paths' untracked files are gone afterwards"
+else
+  bad "workspace-check: the scratch paths' untracked files are gone afterwards" "$(ls -R "$wsd/uploads" "$wsd/node_modules/.cache")"
+fi
+wsc check
+if [ "$code" -eq 2 ] && grep -qF "WORKSPACE_DIGEST is empty" "$work/wsc-direct.log"; then
+  ok "workspace-check: check needs the record step's digest"
+else
+  bad "workspace-check: check needs the record step's digest" "exit $code"$'\n'"$(cat "$work/wsc-direct.log")"
+fi
+set +e
+bash "$root/scripts/check-workspace.sh" > "$work/wsc-usage.log" 2>&1
+code=$?
+set -e
+if [ "$code" -eq 2 ] && grep -qF "usage: check-workspace.sh record|check" "$work/wsc-usage.log"; then
+  ok "workspace-check: usage"
+else
+  bad "workspace-check: usage" "exit $code"$'\n'"$(cat "$work/wsc-usage.log")"
 fi
 
 echo

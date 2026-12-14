@@ -86,6 +86,10 @@ on:
         description: Turn budget for the generator agent (claude --max-turns; emulated with a time limit on opencode).
         type: number
         default: 80
+      scratch_paths:
+        description: Folders the app or the tests write into while the planner and generator work (e.g. uploads/), comma- or newline-separated, besides the built-in ones (test-results/, playwright/.auth/, node_modules/.vite/, .angular/cache/, ...). The workspace check before the steps with APP_ENV skips their untracked files and deletes them first, so nothing put there runs with APP_ENV.
+        type: string
+        default: ""
       generator:
         description: Planner and generator agents. platform (the default) is agents/<framework>/planner.md and generator.md. playwright is Playwright's own planner and generator agents (framework playwright only), generated at run time by the project's Playwright (npx playwright init-agents for the engine) and run with Playwright's test MCP server, on the same engine and model, with the same spec, app and test directory, but without the platform's rules (AGENT-RULES.md); the engine permissions, the sparse checkout and a check that they changed only the test directory still apply. For comparing the two. Its provenance goes to results/provenance.json in the auto-generate-results artifact.
         type: string
@@ -393,6 +397,16 @@ jobs:
           PLAYWRIGHT_FILES_STATE: ${{ runner.temp }}/playwright-agent-files.json
         run: bash "$PLATFORM_DIR/scripts/playwright-agent-files.sh" record
 
+      # Every file outside the test directory, results/ and PR_BODY.md, git-ignored ones included, as it is before the
+      # first agent step, for the check before the steps with APP_ENV (scripts/check-workspace.sh). The record's digest
+      # and the script's are kept as this step's outputs, out of the agents' reach.
+      - name: Record the workspace before the agents
+        id: workspace
+        env:
+          WORKSPACE_RECORD: ${{ runner.temp }}/workspace-record.json
+          SCRATCH_PATHS: ${{ inputs.scratch_paths }}
+        run: bash "$PLATFORM_DIR/scripts/check-workspace.sh" record
+
       # generator: playwright runs Playwright's planner (playwright-test-planner) with the tools of its test MCP server
       # (playwright-test) that it lists, without the platform's rules (AGENT_RULES=none). Its task gives it what the
       # platform's planner gets, the spec, the app and the test directory, and where to save the plan, which it saves
@@ -447,6 +461,22 @@ jobs:
           elif [ ! -s results/generate-report.json ]; then
             echo "::warning::The generator agent did not write results/generate-report.json; the PR description will rely on the diff."
           fi
+
+      # Before a step with APP_ENV, git or a platform script runs again: the agents may have written anywhere in the
+      # workspace, git-ignored places too (the browser server's filename options), and the steps with APP_ENV would run
+      # what they put there. The script itself is checked against the record step's output first.
+      - name: Check the workspace before the steps with APP_ENV
+        env:
+          WORKSPACE_RECORD: ${{ runner.temp }}/workspace-record.json
+          WORKSPACE_DIGEST: ${{ steps.workspace.outputs.digest }}
+          WORKSPACE_SCRIPT: ${{ steps.workspace.outputs.script }}
+        run: |
+          script="$PLATFORM_DIR/scripts/check-workspace.sh"
+          if [ "$(sha256sum "$script" | cut -d ' ' -f 1)" != "$WORKSPACE_SCRIPT" ]; then
+            echo "::error title=Workspace check::$script changed while the agents ran, so it can't check the workspace; the job stops before the steps with APP_ENV."
+            exit 1
+          fi
+          bash "$script" check
 
       # The seed test their setup tools created is removed, and the job stops if they changed anything outside the
       # test directory.
