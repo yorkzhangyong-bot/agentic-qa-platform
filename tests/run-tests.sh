@@ -73,10 +73,12 @@
 #                    out, empty, or auto-heal written out) no label step runs, gh gets the one search it got before
 #                    the input, word for word, and no label call, and the open pull request is found; with a label of
 #                    the caller's own, each label finds its own pull request and not the other's, and none when only
-#                    the other's is open; the label check passes when the list holds the label, in any case, and
-#                    otherwise fails with an ::error:: that names the label and how to create it, also when the list
-#                    can't be read; it creates no label, and after it has failed no step that opens, updates or
-#                    comments on a pull request runs.
+#                    the other's is open; the label check makes one `label list` call, argument by argument, and
+#                    passes when the list holds the label, in any case; when it does not, it fails with an ::error::
+#                    that names the label and says how to create it, and when the list can't be read, with an
+#                    ::error:: that names the label and says that the read failed; it creates no label, and after it
+#                    has failed only five known steps run, none of which looks for, opens, updates or comments on a
+#                    pull request.
 #   TEST_DIR         Both workflows: every job that holds a test run (RUN_CMD) or an agent step (run-agent.sh) sets
 #                    TEST_DIR at job level to the caller's test_dir, else the framework's default, and no step of such
 #                    a job sets another. These are the test, triage, heal and report-defects jobs and the generate
@@ -1644,6 +1646,11 @@ CHECK, SEARCH = "Check that the heal label exists", "Look for an open auto-heal 
 SEARCH_IF = "steps.changes.outputs.changed == 'true'"
 CHECK_IF = "(inputs.heal_label || 'auto-heal') != 'auto-heal'"
 REPOSITORY, BASE = "acme/shop", "main"
+# The label check's one call: every label (gh lists 30 by default, the oldest first), one name per line for grep -x.
+LABEL_LIST = ["label", "list", "--repo", REPOSITORY, "--limit", "1000", "--json", "name", "--jq", ".[].name"]
+# The heal job's steps that GitHub still runs after the label check failed: their `if` holds a status function.
+AFTER_FAILURE = ("Stop the app the healer used", "Stop the app", "Verification results", "Job summary",
+                 "Upload agent results")
 THEIRS = "7 auto-heal/1001 https://github.com/acme/shop/pull/7"                # what `gh pr list` prints with the
 MINE = "9 auto-heal-react/1002 https://github.com/acme/shop/pull/9"           # search's --jq: number, branch, URL
 problems = []
@@ -1791,10 +1798,11 @@ def exists():
         code, text = ran[0][1:]
         expect(code == exit_code and said in text,
                f"{case}: the step must say '{said}' and end with exit code {exit_code}: exit {code}\n{text}")
-        expect(len(calls) == 1 and calls[0][:4] == ["label", "list", "--repo", REPOSITORY],
-               f"{case}: gh must get one label list and no other call:\n{calls}")
-    # A failed check stops the job: GitHub then runs only the later steps whose `if` holds a status function, and none
-    # of those may look for, open, update or comment on a pull request.
+        expect(calls == [LABEL_LIST],
+               f"{case}: gh must get the one label list, argument by argument, and no other call:\n{calls}")
+    # A failed check stops the job: GitHub then runs only the later steps whose `if` holds a status function. Each of
+    # them is a known one, none of which looks for, opens, updates or comments on a pull request; a new one is a
+    # change of this test.
     steps = jobs["heal"]["steps"]
     step = next((s for s in steps if s.get("name") == CHECK), None)
     if step is None:
@@ -1806,6 +1814,9 @@ def exists():
            and not set(touching) & set(still),
            f"after a failed check no step may touch a pull request: the steps that would still run are {still}, "
            f"the steps that touch one {touching}, continue-on-error: {step.get('continue-on-error')}")
+    expect(set(still) <= set(AFTER_FAILURE),
+           f"after a failed check only these steps may still run, {list(AFTER_FAILURE)}; also: "
+           f"{[name for name in still if name not in AFTER_FAILURE]}")
 
 
 if test != "heal-label-check":
