@@ -72,6 +72,10 @@
 #                    the caller's own, each label finds its own pull request and not the other's, and none when only
 #                    the other's is open; the label is created only when the list does not hold it, and a failed list
 #                    or creation is a warning, never a failed job.
+#   TEST_DIR         Both workflows: every job that holds a test run (RUN_CMD) or an agent step (run-agent.sh) sets
+#                    TEST_DIR at job level to the caller's test_dir, else the framework's default, and no step of such
+#                    a job sets another. These are the test, triage, heal and report-defects jobs and the generate
+#                    job.
 #   playwright-agent-files.sh  A seed test the agents' tools created is removed, one the project had stays (tracked or
 #                    not); changes outside the test directory since `record` fail the check (a plan in specs/, a
 #                    changed README, a deleted file, a file changed again), files in results/ and changes from before
@@ -1758,6 +1762,49 @@ for name in heal-label-check heal-label-default-search heal-label-own-search hea
     bad "$name" "$(cat "$hl/$name.log")"
   fi
 done
+
+echo
+echo "TEST_DIR (both workflows give the test folder to every test run and every agent step)"
+if python3 - "$root/.github/workflows/test-and-heal.yml" "$root/.github/workflows/generate-tests.yml" \
+    > "$work/test-dir-wiring.log" 2>&1 <<'PY'
+import os
+import sys
+
+import yaml
+
+problems, found = [], []
+
+
+def expect(condition, message):
+    if not condition:
+        problems.append(message)
+
+
+for path in sys.argv[1:]:
+    workflow = os.path.basename(path)
+    for name, job in yaml.safe_load(open(path, encoding="utf-8"))["jobs"].items():
+        steps = job.get("steps") or []
+        # A test run the workflow starts (RUN_CMD), or an agent step (run-agent.sh), whose agent can start one.
+        if not any("RUN_CMD" in yaml.safe_dump(s) or "run-agent.sh" in str(s.get("run", "")) for s in steps):
+            continue
+        found.append(f"{workflow} {name}")
+        test_dir = (job.get("env") or {}).get("TEST_DIR")
+        expect(test_dir == "${{ inputs.test_dir || needs.config.outputs.default_test_dir }}",
+               f"{workflow} {name}: the job must set TEST_DIR to the caller's test_dir, else the framework's: {test_dir}")
+        for s in steps:
+            expect("TEST_DIR" not in (s.get("env") or {}) and "TEST_DIR=" not in str(s.get("run", "")),
+                   f"{workflow} {name}: the step '{s.get('name')}' must not set a TEST_DIR of its own")
+expect(found == ["test-and-heal.yml test", "test-and-heal.yml triage", "test-and-heal.yml heal",
+                 "test-and-heal.yml report-defects", "generate-tests.yml generate"],
+       f"the jobs that hold a test run or an agent step: {found}")
+print("\n".join(problems))
+sys.exit(1 if problems else 0)
+PY
+then
+  ok "test-dir-wiring"
+else
+  bad "test-dir-wiring" "$(cat "$work/test-dir-wiring.log")"
+fi
 
 echo
 echo "playwright-agent-files.sh (generator: playwright: the seed test, and nothing changed outside the test directory)"
