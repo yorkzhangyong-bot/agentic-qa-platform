@@ -7,14 +7,16 @@ It offers a few of the real servers' tools: some that Playwright's healer agent 
 test_list, browser_snapshot) and some that it doesn't (browser_navigate, browser_run_code_unsafe), the planner's and
 generator's own (planner_setup_page, planner_save_plan, generator_setup_page, generator_read_log,
 generator_write_test), and of @playwright/mcp's, browser_evaluate and the ones the platform denies its agents besides
-browser_run_code_unsafe (browser_file_upload, browser_drop). A call answers "FAKE-MCP-RAN <tool>", so a test can tell
-from the agent's tool results which calls the engine let through.
+browser_run_code_unsafe (browser_file_upload, browser_drop). A call answers "FAKE-MCP-RAN <tool> TEST_DIR=<its value,
+or unset>", so a test can tell from the agent's tool results which calls the engine let through, and which test folder
+the server the engine started got.
 
 Usage: python3 fake_mcp.py   (fake_playwright.py run-test-mcp-server runs it for the engine, which talks JSON-RPC to
 it over stdin and stdout, one message per line)
 """
 
 import json
+import os
 import sys
 
 TOOLS = ("test_run", "test_debug", "test_list", "browser_snapshot", "browser_navigate", "browser_run_code_unsafe",
@@ -45,7 +47,8 @@ for line in sys.stdin:
     elif method == "tools/call":
         name = params.get("name")
         if name in TOOLS:
-            result = {"content": [{"type": "text", "text": f"{MARKER} {name}"}]}
+            text = f"{MARKER} {name} TEST_DIR={os.environ.get('TEST_DIR', 'unset')}"
+            result = {"content": [{"type": "text", "text": text}]}
         else:
             send({"jsonrpc": "2.0", "id": request["id"], "error": {"code": -32602, "message": f"unknown tool {name}"}})
             continue

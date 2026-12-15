@@ -3,8 +3,8 @@ name: test-and-heal
 # Reusable workflow: run the caller's UI tests. When they fail, the triage agent classifies each failure, and then two
 # jobs run in parallel:
 #   - heal: the healer agent repairs the SELECTOR_DRIFT failures, anti-cheat.sh checks the diff, and the pr-writer
-#     agent describes the result in a pull request on auto-heal/<run_id>, or in an update to the open auto-heal PR
-#     for the same base branch;
+#     agent describes the result in a pull request on <heal_label>/<run_id> (default auto-heal), or in an update to
+#     the open PR with the caller's heal label for the same base branch;
 #   - report-defects: the defect-reporter agent writes a report for each REAL_BUG failure, and
 #     scripts/report-defects.sh opens a GitHub issue for it, or comments on the open issue for the same failure.
 # Agents run on the selected engine (Claude Code or OpenCode) via scripts/stage-agents.sh and scripts/run-agent.sh.
@@ -76,6 +76,10 @@ on:
         description: Healer agent of the heal job. platform (the default) is agents/<framework>/healer.md. playwright is Playwright's own healer agent (framework playwright only), generated at run time by the project's Playwright (npx playwright init-agents for the engine) and run with Playwright's test MCP server, on the same engine and model, under the same rules (AGENT-RULES.md, the engine permissions); triage, verification, anti-cheat, the locator check, the pull request and the verdict stay the same. For comparing the two healers. Its provenance goes to results/provenance.json in the auto-heal-results artifact.
         type: string
         default: platform
+      heal_label:
+        description: "Label of this caller's heal pull requests, and the start of their branch names (<heal_label>/<run_id>). The heal job reuses an open pull request only when it has this label and the same base branch. Create a label other than auto-heal in the repository before the first heal run: the heal job checks it early, right after the platform's checkout, before anything is installed and before any agent runs, and without it the job fails and opens no pull request. Give each test-and-heal caller of a repository its own label, so that their heal pull requests never mix. Lowercase letters, digits and hyphens, at most 50, and not the name of a branch of the repository; empty means auto-heal."
+        type: string
+        default: auto-heal
       defect_max_turns:
         description: Turn budget for the defect-reporter agent (claude --max-turns; emulated with a time limit on opencode).
         type: number
@@ -204,6 +208,13 @@ jobs:
               ;;
             *) echo "::error::Unknown healer '$HEALER'. Use platform or playwright."; exit 1 ;;
           esac
+
+      - name: Check the heal label
+        env:
+          HEAL_LABEL: ${{ inputs.heal_label || 'auto-heal' }}
+        run: |
+          label_ok() ( LC_ALL=C; [[ "$1" =~ ^[a-z0-9][a-z0-9-]{0,49}$ ]] )   # byte by byte, whatever the locale
+          label_ok "$HEAL_LABEL" || { echo "::error::heal_label must be 1 to 50 lowercase letters, digits and hyphens and must not start with a hyphen, because it starts a branch name; got '$HEAL_LABEL'."; exit 1; }
 
       - name: Check the app inputs
         if: inputs.app_start_command != ''
@@ -715,6 +726,7 @@ jobs:
       PR_BASE: ${{ github.head_ref || github.ref_name }}
       MCP_TIMEOUT: "60000"
       HEALER: ${{ inputs.healer }}
+      HEAL_LABEL: ${{ inputs.heal_label || 'auto-heal' }}
     steps:
       - name: Checkout the tested commit
         uses: actions/checkout@v7
@@ -745,6 +757,23 @@ jobs:
       # tests/ or BACKLOG.md, so fail if the checkout above has any of them.
       - name: Check the platform checkout
         run: bash "$PLATFORM_DIR/scripts/check-platform-checkout.sh"
+
+      # A heal label of the caller's own must exist before a heal: the job creates none (GitHub refuses that to a
+      # token without issues: write) and opens no pull request without it. Checked before anything is installed.
+      - name: Check that the heal label exists
+        if: (inputs.heal_label || 'auto-heal') != 'auto-heal'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if ! labels="$(gh label list --repo "$GITHUB_REPOSITORY" --limit 1000 --json name --jq '.[].name')"; then
+            echo "::error::Could not read the labels of $GITHUB_REPOSITORY, so the heal job cannot tell whether the label $HEAL_LABEL (heal_label) exists. It opens no pull request without that label."
+            exit 1
+          fi
+          if ! grep -qixF -- "$HEAL_LABEL" <<< "$labels"; then
+            echo "::error::The label $HEAL_LABEL (heal_label) does not exist in $GITHUB_REPOSITORY. Create it once, for example with: gh label create $HEAL_LABEL --repo $GITHUB_REPOSITORY. The heal job opens no pull request without it."
+            exit 1
+          fi
+          echo "The label $HEAL_LABEL exists."
 
       - name: Set up Node.js
         uses: actions/setup-node@v7
@@ -1150,7 +1179,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          pr="$(gh pr list --repo "$GITHUB_REPOSITORY" --label auto-heal --state open --base "$PR_BASE" \
+          pr="$(gh pr list --repo "$GITHUB_REPOSITORY" --label "$HEAL_LABEL" --state open --base "$PR_BASE" \
             --json number,headRefName,url --jq 'sort_by(.number) | first | select(. != null) | "\(.number) \(.headRefName) \(.url)"')"
           if [ -n "$pr" ]; then
             read -r number branch url <<< "$pr"
@@ -1159,9 +1188,9 @@ jobs:
               echo "branch=$branch"
               echo "url=$url"
             } >> "$GITHUB_OUTPUT"
-            echo "Open auto-heal PR #$number ($url): pushing this run to $branch instead of opening a new PR."
+            echo "Open $HEAL_LABEL PR #$number ($url): pushing this run to $branch instead of opening a new PR."
           else
-            echo "No open auto-heal PR targets $PR_BASE; a new one will be opened."
+            echo "No open $HEAL_LABEL PR targets $PR_BASE; a new one will be opened."
           fi
 
       - name: Open or update pull request
@@ -1169,11 +1198,11 @@ jobs:
         if: steps.changes.outputs.changed == 'true'
         uses: peter-evans/create-pull-request@5f6978faf089d4d20b00c7766989d076bb2fc7f1 # v8.1.1
         with:
-          branch: ${{ steps.existing.outputs.branch || format('auto-heal/{0}', github.run_id) }}
+          branch: ${{ steps.existing.outputs.branch || format('{0}/{1}', inputs.heal_label || 'auto-heal', github.run_id) }}
           base: ${{ github.head_ref || github.ref_name }}
           title: "Auto-heal: repair failing tests"
           body-path: PR_BODY.md
-          labels: auto-heal
+          labels: ${{ inputs.heal_label || 'auto-heal' }}
           commit-message: "test: auto-heal failing tests (run ${{ github.run_id }})"
           delete-branch: true
           # A locator that now points to an element with another role or name: a draft, also when this run updates an

@@ -167,7 +167,8 @@ test-and-heal.yml
                   the test dir), app-server.sh stop, app-server.sh start (with APP_ENV), verification run, app-server.sh stop,
                   anti-cheat.sh, run-agent.sh pr-writer → PR_BODY.md, locator-check.sh (draft on a
                   changed element; before for test IDs, CSS and XPath from the cached record of the last green
-                  run), open PR auto-heal/<run_id> (or update + comment on the open one)
+                  run), open PR <heal_label>/<run_id> (default auto-heal; or update + comment on the open PR
+                  with the caller's heal label)
   report-defects  report-defects.sh prepare → results/defect-candidates.json,
                   run-agent.sh defect-reporter → results/defects/<slug>.md,
                   report-defects.sh publish → a new issue, or a comment on the open one
@@ -342,7 +343,9 @@ OpenCode's known gaps:
    [Starting the app in the workflow](#starting-the-app-in-the-workflow-app_start_command)).
 3. Under **Settings → Actions → General**, enable **Allow GitHub Actions to create and approve pull requests**.
 4. Create the labels `auto-heal`, `auto-generate` and `ready-for-tests`. Only maintainers should be able to apply
-   `ready-for-tests`. The defect labels (`bug` and `agentic-qa` by default) are created on first use.
+   `ready-for-tests`. The defect labels (`bug` and `agentic-qa` by default) are created on first use. A caller with
+   a heal label of its own (`heal_label`) needs that label too: create it before its first heal run, since the heal
+   job creates no label, and without it fails and opens no pull request.
 5. Copy `templates/caller-test-and-heal.yml` and `templates/caller-generate.yml` to `.github/workflows/`.
 6. In both files:
    - check that the `uses:` line points at this repository (the templates use
@@ -353,13 +356,14 @@ OpenCode's known gaps:
    Keep `issues: write` in the `permissions` of the test-and-heal caller. The `report-defects` job needs it, and
    GitHub won't start the workflow without it, even with `report_defects: false`.
 7. Make the tests read their base URL from the environment. The workflows export `APP_URL` and `BASE_URL`, and
-   for Cypress also `CYPRESS_BASE_URL`. With a Playwright `webServer` and `app_start_command`, set
-   `reuseExistingServer: true`, so a test run reuses the app the workflow started.
+   for Cypress also `CYPRESS_BASE_URL`. They also export `TEST_DIR`, the caller's `test_dir`, to every test run and
+   agent step. With a Playwright `webServer` and `app_start_command`, set `reuseExistingServer: true`, so a test run
+   reuses the app the workflow started.
 8. Check that the framework's commands work from the repository root (`npm ci` + `npx playwright test`,
    `npx cypress run`, or `mvn -B test`).
-9. Push to `main` or open a pull request. Failures caused by selector drift come back as an `auto-heal` PR, and
-   real bugs as `agentic-qa` issues. The template's comments show how to gate pull-request healing behind a label
-   to save API budget.
+9. Push to `main` or open a pull request. Failures caused by selector drift come back as a PR with the caller's
+   heal label (`auto-heal` by default), and real bugs as `agentic-qa` issues. The template's comments show how to
+   gate pull-request healing behind a label to save API budget.
 10. Label an issue `ready-for-tests`, or run the workflow manually with `spec_path`. Generated tests come back
     as an `auto-generate` PR.
 
@@ -370,7 +374,7 @@ OpenCode's known gaps:
 | Input | Required | Default | Description |
 |---|---|---|---|
 | `framework` | yes | — | Framework config to use: `playwright`, `cypress`, `selenium` (any `frameworks/<name>.json`). Cypress and Selenium are experimental; see [What's in the platform](#whats-in-the-platform). |
-| `test_dir` | no | framework's `default_test_dir` | Directory containing the tests, relative to the repository root. |
+| `test_dir` | no | framework's `default_test_dir` | Directory containing the tests, relative to the repository root. Given to every test run and agent step as `TEST_DIR`. |
 | `app_url` | no | `""` | Base URL of a running, disposable test instance of the app. Exported as `APP_URL`, `BASE_URL` and `CYPRESS_BASE_URL`. The agents browse it through MCP. With `app_start_command`, the URL the started app listens on, e.g. `http://localhost:4200`. |
 | `app_start_command` | no | `""` | Command that starts the app in each job that needs it, run with bash from the repository root. The `test` job and the heal job's verification run get it with `APP_ENV`, the agents without; it is stopped afterwards. Needs `app_url`. See [Starting the app in the workflow](#starting-the-app-in-the-workflow-app_start_command). |
 | `app_ready_url` | no | `app_url` | URL that answers once the started app is up (HTTP 2xx, 3xx or 400–403). |
@@ -383,6 +387,7 @@ OpenCode's known gaps:
 | `triage_max_turns` | no | `15` | Turn budget for the triage agent. Exact on claude; emulated on opencode. |
 | `heal_max_turns` | no | `40` | Turn budget for the healer agent. Exact on claude; emulated on opencode. |
 | `healer` | no | `platform` | Healer agent of the `heal` job: `platform` (`agents/<framework>/healer.md`) or `playwright`, Playwright's own healer agent, generated at run time by the project's Playwright (framework `playwright` only). Equal options: either one runs behind the same triage and checks, and the rest of the run stays the same. See [The healer is pluggable](#the-healer-is-pluggable) and [Playwright's healer](#playwrights-healer-healer-playwright). |
+| `heal_label` | no | `auto-heal` | Label of this caller's heal pull requests, and the start of their branch names (`<heal_label>/<run_id>`). The `heal` job reuses an open pull request only when it has this label and the same base branch. Create a label other than `auto-heal` in the repository before the first heal run: the `heal` job checks it early, right after the platform's checkout, before anything is installed and before any agent runs, and without it fails and opens no pull request; it creates no label. Give each test-and-heal caller of a repository its own label, so that their heal pull requests never mix; see [Two suites in one repository](#two-suites-in-one-repository). 1 to 50 lowercase letters, digits and hyphens, not starting with a hyphen; anything else fails in the `test` job, before the tests run. It must not be the name of a branch of the repository: git can't create `<heal_label>/<run_id>` beside it. Empty means `auto-heal`. |
 | `defect_max_turns` | no | `20` | Turn budget for the defect-reporter agent. Exact on claude; emulated on opencode. |
 | `locator_renames` | no | `""` | Accessible-name changes the [locator check](#locator-check) accepts after healing, one `old -> new` per line (e.g. `Sign in -> Log in`). Each use is logged and marked in the PR. |
 | `scratch_paths` | no | `""` | Folders the app or the tests write into while the agents work (e.g. `uploads/`), comma- or newline-separated, besides the built-in ones. The [workspace check](#nothing-the-agents-leave-runs-with-app_env) skips their untracked files and deletes them before the steps with `APP_ENV`. |
@@ -443,6 +448,9 @@ How it runs:
     agent wrote no `results/triage.json`, or the file classifies none of the failures. If it classifies only some
     of them, a warning says so.
 - **`heal`** runs only if triage found `SELECTOR_DRIFT` items. It gets `contents: write` and `pull-requests: write`.
+  - With a `heal_label` other than `auto-heal`, it checks early, right after the platform's checkout, before
+    anything is installed and before any agent runs, that the repository has the label. When it doesn't, or when
+    the labels can't be read, the job fails there and opens no pull request. It creates no label.
   - For Playwright it restores the failures' `error-context.md` files at the same paths, and nothing else from the
     test run. A test run empties `test-results/`, so they stay until the healer's first run.
   - The job fails if the healer doesn't write its report.
@@ -469,9 +477,10 @@ How it runs:
   and it no longer appears in the verification run's `verify-failures.json`); `FLAKY` fails only with `fail_on_flaky`.
   Its summary lists every failing test with its classification and its issue or pull request link. It is off by
   default so existing callers and the benchmark runner keep their run conclusions.
-- **Pull request.** If an open `auto-heal` PR already targets the same base branch, the run pushes its result to
-  that PR's branch and comments on the PR. Otherwise it opens a new PR on `auto-heal/<run_id>`, titled
-  "Auto-heal: repair failing tests", with the label `auto-heal`.
+- **Pull request.** If an open PR with the caller's `heal_label` already targets the same base branch, the run
+  pushes its result to that PR's branch and comments on the PR. Otherwise it opens a new PR on
+  `<heal_label>/<run_id>`, titled "Auto-heal: repair failing tests", with that label. By default the label is
+  `auto-heal`. A PR with another label is never reused.
 - **Concurrency.** One run per caller workflow and ref at a time. Later runs wait; nothing is cancelled.
 
 #### Playwright's healer (`healer: playwright`)
@@ -527,7 +536,7 @@ same, and the healer runs on the same engine and model.
 | Input | Required | Default | Description |
 |---|---|---|---|
 | `framework` | yes | — | Framework config to use. |
-| `test_dir` | no | framework's `default_test_dir` | Where the generated tests go. |
+| `test_dir` | no | framework's `default_test_dir` | Where the generated tests go. Given to every test run and agent step as `TEST_DIR`. |
 | `app_url` | no | `""` | Disposable test instance the planner and generator explore through MCP. Exported as in `test-and-heal.yml`. With `app_start_command`, the URL the started app listens on. |
 | `app_start_command` | no | `""` | Command that starts the app in the job: without `APP_ENV` for the planner and generator, and again with it for the test run after generation; stopped afterwards. Needs `app_url`. See [Starting the app in the workflow](#starting-the-app-in-the-workflow-app_start_command). |
 | `app_ready_url` | no | `app_url` | URL that answers once the started app is up (HTTP 2xx, 3xx or 400–403). |
@@ -804,6 +813,38 @@ them show up in the diff that goes into the pull request. Keep such state out of
 `app_reset_command`.
 
 Self-hosted runners need `curl` and a bash with job control for this; nothing else.
+
+## Two suites in one repository
+
+A repository with two test suites, for example one per user interface, gets one test-and-heal caller per suite.
+Each caller has its own `test_dir`, its own `heal_label`, created in the repository first, and its own workflow
+name:
+
+```yaml
+name: Test & heal (admin)             # the runs of one caller queue by this name
+# ...
+    with:
+      framework: playwright
+      test_dir: tests/admin           # this suite's folder
+      heal_label: auto-heal-admin     # this caller's heal pull requests
+```
+
+- **`test_dir`.** The folder is given to every test run and every agent step as `TEST_DIR`: to the workflow's own
+  test runs, and to a test run an agent starts, through the engine's shell tool or, with Playwright's own healer,
+  planner or generator, through Playwright's test server. The framework's commands run from the repository root,
+  so a test setup there, such as the root `playwright.config.ts`, serves both callers and picks its suite by
+  `TEST_DIR`.
+- **`heal_label`.** The heal job reuses an open pull request only when it has the caller's label and the same base
+  branch. With one label for two callers, the second suite's repair would be pushed to the first suite's open pull
+  request. One of the callers can keep the default, `auto-heal`; create the other's label in the repository before
+  its first heal run, since the heal job creates none.
+- **The workflow name.** One run per caller workflow and ref at a time: the runs queue by the caller's `name`, so
+  two callers with the same name would wait for each other.
+- **Not in `APP_ENV`.** Don't set `TEST_DIR` in `APP_ENV`: it would change the workflow's own test runs only, and
+  the agents' runs would then test another suite. The platform doesn't refuse it.
+
+A generate caller per suite needs only its own `test_dir` and name: generated tests always come back in a new pull
+request.
 
 ## Job summary
 
@@ -1343,6 +1384,30 @@ These are **not** detected by the scripts and must be checked by the reviewer (t
     `playwright`, the planner and generator steps must run the platform's agents with their tasks unchanged.
     `playwright-agent-files.sh` must run before and after them only with `playwright`, and no other step may
     depend on the input;
+  - `test-and-heal.yml`'s `heal_label` input (`heal-label-wiring`): it must be an optional string that defaults to
+    `auto-heal`, and the test job must check it in its second step, byte by byte. The heal job must search for its
+    open pull request by it and name no label itself, and give it to the pull request as its label and the start of
+    its branch name. For a label other than `auto-heal`, right after "Check the platform checkout", it must check
+    that the repository has the label, with its own token and never past a failure; no later step that opens,
+    updates or comments on a pull request may run after a failure, and no other `run` block may name `gh label`.
+    The pull-request step as a whole, but for its branch and its label, and the comment on an updated pull request
+    must be as before the input; no other job may read the input, nor the test job's own keys. Four replays run the
+    steps' own `run` blocks with a stand-in `gh`, which logs its arguments and answers from prepared files:
+    - `heal-label-check`: `auto-heal`, `auto-heal-react`, `a`, `0-9` and 50 characters must pass; a capital letter,
+      a leading hyphen, a space, `_`, `/`, `.` and 51 characters must stop the job with the message that names
+      `heal_label`;
+    - `heal-label-default-search`: without the setting (left out, empty, or `auto-heal` written out) no label step
+      may run, and `gh` must get the one search it got before the input, word for word, and no label call;
+    - `heal-label-own-search`: with a label of the caller's own, each label must find its own open pull request and
+      not the other's, and none when only the other's is open;
+    - `heal-label-exists`: the check must make one `gh label list` call, argument by argument, and pass when the
+      list holds the label, in any case; when it doesn't, fail with an `::error::` that names the label and says
+      how to create it, and when the list can't be read, with an `::error::` that names the label and says that
+      the read failed; it must create no label, and after it fails only five known steps may run, none of which
+      looks for, opens, updates or comments on a pull request;
+  - `TEST_DIR` (`test-dir-wiring`): in both workflows, every job that holds a test run or an agent step must set
+    `TEST_DIR` at job level to the caller's `test_dir`, else the framework's default, and no step of such a job may
+    set another;
   - `playwright-agent-files.sh`: a seed test the agents' tools created must be removed, and one the project had
     must stay; a change outside the test directory since `record` must fail the check, and results/ and changes
     from before must not;
@@ -1438,7 +1503,10 @@ These are **not** detected by the scripts and must be checked by the reviewer (t
     `HEALER=playwright` and a stand-in test MCP server, must be able to use the tools it lists, and only those, and
     must hit the same refusals. With a stand-in `browser` server, the platform's agents must be refused
     `browser_run_code_unsafe`, `browser_file_upload` and `browser_drop`, and still run `browser_snapshot` and
-    `browser_evaluate`. Skipped for an engine that isn't installed, unless `REQUIRE_ENGINES=1`.
+    `browser_evaluate`. `TEST_DIR`, which the engine gets as the workflows' jobs set it, must reach a test run an
+    agent starts: `npx playwright test` through the shell tool, and `test_run`, `planner_setup_page` and
+    `generator_write_test` of Playwright's test server, must show it. Skipped for an engine that isn't installed,
+    unless `REQUIRE_ENGINES=1`.
 - `.github/workflows/ci.yml` runs on every push and pull request:
   - `shellcheck` on the scripts;
   - `actionlint` on the workflows;

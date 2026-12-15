@@ -21,7 +21,7 @@ jobs:
     permissions: { contents: write, pull-requests: write, issues: write }
     with:
       framework: playwright # playwright | cypress | selenium
-      test_dir: tests
+      test_dir: tests   # the tests' folder; every test run and agent step gets it as TEST_DIR
       app_url: ${{ vars.APP_URL }}   # with app_start_command: the URL the started app listens on, e.g. http://localhost:4200
       # To start the app in the jobs (when nothing serves it at app_url): the command, the URL that answers once it is
       # up (default app_url), and a reset of the test data before every start if the app keeps state in a database
@@ -39,6 +39,8 @@ jobs:
       # enable_verdict: true              # default false: fail the run on REAL_BUG, ENV or unhealed drift
       # fail_on_flaky: true               # with enable_verdict, also fail the run on FLAKY
       # healer: playwright                # default platform: heal with Playwright's own healer agent, to compare
+      # heal_label: auto-heal-admin       # default auto-heal: label of this caller's heal PRs; a second caller needs its own
+      #                                   # (create it in the repository first: the heal job creates no label)
     secrets:
       ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
       # DEEPSEEK_API_KEY: ${{ secrets.DEEPSEEK_API_KEY }}
