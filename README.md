@@ -167,7 +167,8 @@ test-and-heal.yml
                   the test dir), app-server.sh stop, app-server.sh start (with APP_ENV), verification run, app-server.sh stop,
                   anti-cheat.sh, run-agent.sh pr-writer → PR_BODY.md, locator-check.sh (draft on a
                   changed element; before for test IDs, CSS and XPath from the cached record of the last green
-                  run), open PR auto-heal/<run_id> (or update + comment on the open one)
+                  run), open PR <heal_label>/<run_id> (default auto-heal; or update + comment on the open PR
+                  with the caller's heal label)
   report-defects  report-defects.sh prepare → results/defect-candidates.json,
                   run-agent.sh defect-reporter → results/defects/<slug>.md,
                   report-defects.sh publish → a new issue, or a comment on the open one
@@ -342,8 +343,9 @@ OpenCode's known gaps:
    [Starting the app in the workflow](#starting-the-app-in-the-workflow-app_start_command)).
 3. Under **Settings → Actions → General**, enable **Allow GitHub Actions to create and approve pull requests**.
 4. Create the labels `auto-heal`, `auto-generate` and `ready-for-tests`. Only maintainers should be able to apply
-   `ready-for-tests`. The defect labels (`bug` and `agentic-qa` by default) are created on first use. A heal label
-   of the caller's own (`heal_label`) is created by the heal job when it is missing.
+   `ready-for-tests`. The defect labels (`bug` and `agentic-qa` by default) are created on first use. A caller with
+   a heal label of its own (`heal_label`) needs that label too: create it before its first heal run, since the heal
+   job creates no label, and without it fails and opens no pull request.
 5. Copy `templates/caller-test-and-heal.yml` and `templates/caller-generate.yml` to `.github/workflows/`.
 6. In both files:
    - check that the `uses:` line points at this repository (the templates use
@@ -359,9 +361,9 @@ OpenCode's known gaps:
    reuses the app the workflow started.
 8. Check that the framework's commands work from the repository root (`npm ci` + `npx playwright test`,
    `npx cypress run`, or `mvn -B test`).
-9. Push to `main` or open a pull request. Failures caused by selector drift come back as an `auto-heal` PR, and
-   real bugs as `agentic-qa` issues. The template's comments show how to gate pull-request healing behind a label
-   to save API budget.
+9. Push to `main` or open a pull request. Failures caused by selector drift come back as a PR with the caller's
+   heal label (`auto-heal` by default), and real bugs as `agentic-qa` issues. The template's comments show how to
+   gate pull-request healing behind a label to save API budget.
 10. Label an issue `ready-for-tests`, or run the workflow manually with `spec_path`. Generated tests come back
     as an `auto-generate` PR.
 
@@ -385,7 +387,7 @@ OpenCode's known gaps:
 | `triage_max_turns` | no | `15` | Turn budget for the triage agent. Exact on claude; emulated on opencode. |
 | `heal_max_turns` | no | `40` | Turn budget for the healer agent. Exact on claude; emulated on opencode. |
 | `healer` | no | `platform` | Healer agent of the `heal` job: `platform` (`agents/<framework>/healer.md`) or `playwright`, Playwright's own healer agent, generated at run time by the project's Playwright (framework `playwright` only). Equal options: either one runs behind the same triage and checks, and the rest of the run stays the same. See [The healer is pluggable](#the-healer-is-pluggable) and [Playwright's healer](#playwrights-healer-healer-playwright). |
-| `heal_label` | no | `auto-heal` | Label of this caller's heal pull requests, and the start of their branch names (`<heal_label>/<run_id>`). The `heal` job reuses an open pull request only when it has this label and the same base branch, and creates a label other than `auto-heal` when the repository doesn't have it. Give each test-and-heal caller of a repository its own label, so that their heal pull requests never mix; see [Two suites in one repository](#two-suites-in-one-repository). 1 to 50 lowercase letters, digits and hyphens, not starting with a hyphen; anything else fails in the `test` job, before the tests run. Empty means `auto-heal`. |
+| `heal_label` | no | `auto-heal` | Label of this caller's heal pull requests, and the start of their branch names (`<heal_label>/<run_id>`). The `heal` job reuses an open pull request only when it has this label and the same base branch. Create a label other than `auto-heal` in the repository before the first heal run: the `heal` job checks it early, right after the platform's checkout, before anything is installed and before any agent runs, and without it fails and opens no pull request; it creates no label. Give each test-and-heal caller of a repository its own label, so that their heal pull requests never mix; see [Two suites in one repository](#two-suites-in-one-repository). 1 to 50 lowercase letters, digits and hyphens, not starting with a hyphen; anything else fails in the `test` job, before the tests run. It must not be the name of a branch of the repository: git can't create `<heal_label>/<run_id>` beside it. Empty means `auto-heal`. |
 | `defect_max_turns` | no | `20` | Turn budget for the defect-reporter agent. Exact on claude; emulated on opencode. |
 | `locator_renames` | no | `""` | Accessible-name changes the [locator check](#locator-check) accepts after healing, one `old -> new` per line (e.g. `Sign in -> Log in`). Each use is logged and marked in the PR. |
 | `scratch_paths` | no | `""` | Folders the app or the tests write into while the agents work (e.g. `uploads/`), comma- or newline-separated, besides the built-in ones. The [workspace check](#nothing-the-agents-leave-runs-with-app_env) skips their untracked files and deletes them before the steps with `APP_ENV`. |
@@ -812,7 +814,8 @@ Self-hosted runners need `curl` and a bash with job control for this; nothing el
 ## Two suites in one repository
 
 A repository with two test suites, for example one per user interface, gets one test-and-heal caller per suite.
-Each caller has its own `test_dir`, its own `heal_label` and its own workflow name:
+Each caller has its own `test_dir`, its own `heal_label`, created in the repository first, and its own workflow
+name:
 
 ```yaml
 name: Test & heal (admin)             # the runs of one caller queue by this name
@@ -830,7 +833,8 @@ name: Test & heal (admin)             # the runs of one caller queue by this nam
   `TEST_DIR`.
 - **`heal_label`.** The heal job reuses an open pull request only when it has the caller's label and the same base
   branch. With one label for two callers, the second suite's repair would be pushed to the first suite's open pull
-  request. One of the callers can keep the default, `auto-heal`.
+  request. One of the callers can keep the default, `auto-heal`; create the other's label in the repository before
+  its first heal run, since the heal job creates none.
 - **The workflow name.** One run per caller workflow and ref at a time: the runs queue by the caller's `name`, so
   two callers with the same name would wait for each other.
 - **Not in `APP_ENV`.** Don't set `TEST_DIR` in `APP_ENV`: it would change the workflow's own test runs only, and
@@ -1379,11 +1383,13 @@ These are **not** detected by the scripts and must be checked by the reviewer (t
     depend on the input;
   - `test-and-heal.yml`'s `heal_label` input (`heal-label-wiring`): it must be an optional string that defaults to
     `auto-heal`, and the test job must check it in its second step, byte by byte. The heal job must search for its
-    open pull request by it and name no label itself, give it to the pull request as its label and the start of its
-    branch name, and create a missing label right before the search, only for a label other than `auto-heal`. The
-    rest of the pull-request step and the comment on an updated pull request must be as before the input, and no
-    other job may read it. Four replays run the steps' own `run` blocks with a stand-in `gh`, which logs its
-    arguments and answers from prepared files:
+    open pull request by it and name no label itself, and give it to the pull request as its label and the start of
+    its branch name. For a label other than `auto-heal`, right after "Check the platform checkout", it must check
+    that the repository has the label, with its own token and never past a failure; no later step that opens,
+    updates or comments on a pull request may run after a failure, and no other `run` block may name `gh label`.
+    The pull-request step as a whole, but for its branch and its label, and the comment on an updated pull request
+    must be as before the input; no other job may read the input, nor the test job's own keys. Four replays run the
+    steps' own `run` blocks with a stand-in `gh`, which logs its arguments and answers from prepared files:
     - `heal-label-check`: `auto-heal`, `auto-heal-react`, `a`, `0-9` and 50 characters must pass; a capital letter,
       a leading hyphen, a space, `_`, `/`, `.` and 51 characters must stop the job with the message that names
       `heal_label`;
@@ -1391,8 +1397,9 @@ These are **not** detected by the scripts and must be checked by the reviewer (t
       may run, and `gh` must get the one search it got before the input, word for word, and no label call;
     - `heal-label-own-search`: with a label of the caller's own, each label must find its own open pull request and
       not the other's, and none when only the other's is open;
-    - `heal-label-created`: the label must be created only when the list doesn't hold it, and a failed list or
-      creation must be a warning, never a failed job;
+    - `heal-label-exists`: the check must pass when the list holds the label, in any case, and otherwise fail with
+      an `::error::` that names the label and how to create it, also when the list can't be read; it must create
+      no label, and after it fails no step that looks for, opens, updates or comments on a pull request may run;
   - `TEST_DIR` (`test-dir-wiring`): in both workflows, every job that holds a test run or an agent step must set
     `TEST_DIR` at job level to the caller's `test_dir`, else the framework's default, and no step of such a job may
     set another;

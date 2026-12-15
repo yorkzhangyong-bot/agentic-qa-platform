@@ -40,6 +40,7 @@ jobs:
       # fail_on_flaky: true               # with enable_verdict, also fail the run on FLAKY
       # healer: playwright                # default platform: heal with Playwright's own healer agent, to compare
       # heal_label: auto-heal-admin       # default auto-heal: label of this caller's heal PRs; a second caller needs its own
+      #                                   # (create it in the repository first: the heal job creates no label)
     secrets:
       ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
       # DEEPSEEK_API_KEY: ${{ secrets.DEEPSEEK_API_KEY }}

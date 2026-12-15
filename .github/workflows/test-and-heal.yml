@@ -3,8 +3,8 @@ name: test-and-heal
 # Reusable workflow: run the caller's UI tests. When they fail, the triage agent classifies each failure, and then two
 # jobs run in parallel:
 #   - heal: the healer agent repairs the SELECTOR_DRIFT failures, anti-cheat.sh checks the diff, and the pr-writer
-#     agent describes the result in a pull request on auto-heal/<run_id>, or in an update to the open auto-heal PR
-#     for the same base branch;
+#     agent describes the result in a pull request on <heal_label>/<run_id> (default auto-heal), or in an update to
+#     the open PR with the caller's heal label for the same base branch;
 #   - report-defects: the defect-reporter agent writes a report for each REAL_BUG failure, and
 #     scripts/report-defects.sh opens a GitHub issue for it, or comments on the open issue for the same failure.
 # Agents run on the selected engine (Claude Code or OpenCode) via scripts/stage-agents.sh and scripts/run-agent.sh.
@@ -77,7 +77,7 @@ on:
         type: string
         default: platform
       heal_label:
-        description: "Label of this caller's heal pull requests, and the start of their branch names (<heal_label>/<run_id>). The heal job reuses an open pull request only when it has this label and the same base branch. Create a label other than auto-heal in the repository before the first heal run: the heal job checks it early, right after the platform's checkout, before anything is installed and before any agent runs, and without it the job fails and opens no pull request. Give each test-and-heal caller of a repository its own label, so that their heal pull requests never mix. Lowercase letters, digits and hyphens, at most 50; empty means auto-heal."
+        description: "Label of this caller's heal pull requests, and the start of their branch names (<heal_label>/<run_id>). The heal job reuses an open pull request only when it has this label and the same base branch. Create a label other than auto-heal in the repository before the first heal run: the heal job checks it early, right after the platform's checkout, before anything is installed and before any agent runs, and without it the job fails and opens no pull request. Give each test-and-heal caller of a repository its own label, so that their heal pull requests never mix. Lowercase letters, digits and hyphens, at most 50, and not the name of a branch of the repository; empty means auto-heal."
         type: string
         default: auto-heal
       defect_max_turns:
