@@ -76,6 +76,10 @@ on:
         description: Healer agent of the heal job. platform (the default) is agents/<framework>/healer.md. playwright is Playwright's own healer agent (framework playwright only), generated at run time by the project's Playwright (npx playwright init-agents for the engine) and run with Playwright's test MCP server, on the same engine and model, under the same rules (AGENT-RULES.md, the engine permissions); triage, verification, anti-cheat, the locator check, the pull request and the verdict stay the same. For comparing the two healers. Its provenance goes to results/provenance.json in the auto-heal-results artifact.
         type: string
         default: platform
+      heal_label:
+        description: Label of this caller's heal pull requests, and the start of their branch names (<heal_label>/<run_id>). The heal job reuses an open pull request only when it has this label and the same base branch. Give each test-and-heal caller of a repository its own label, so that their heal pull requests never mix. Lowercase letters, digits and hyphens, at most 50; empty means auto-heal.
+        type: string
+        default: auto-heal
       defect_max_turns:
         description: Turn budget for the defect-reporter agent (claude --max-turns; emulated with a time limit on opencode).
         type: number
@@ -204,6 +208,13 @@ jobs:
               ;;
             *) echo "::error::Unknown healer '$HEALER'. Use platform or playwright."; exit 1 ;;
           esac
+
+      - name: Check the heal label
+        env:
+          HEAL_LABEL: ${{ inputs.heal_label || 'auto-heal' }}
+        run: |
+          label_ok() ( LC_ALL=C; [[ "$1" =~ ^[a-z0-9][a-z0-9-]{0,49}$ ]] )   # byte by byte, whatever the locale
+          label_ok "$HEAL_LABEL" || { echo "::error::heal_label must be 1 to 50 lowercase letters, digits and hyphens and must not start with a hyphen, because it starts a branch name; got '$HEAL_LABEL'."; exit 1; }
 
       - name: Check the app inputs
         if: inputs.app_start_command != ''
@@ -715,6 +726,7 @@ jobs:
       PR_BASE: ${{ github.head_ref || github.ref_name }}
       MCP_TIMEOUT: "60000"
       HEALER: ${{ inputs.healer }}
+      HEAL_LABEL: ${{ inputs.heal_label || 'auto-heal' }}
     steps:
       - name: Checkout the tested commit
         uses: actions/checkout@v7
@@ -1150,7 +1162,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          pr="$(gh pr list --repo "$GITHUB_REPOSITORY" --label auto-heal --state open --base "$PR_BASE" \
+          pr="$(gh pr list --repo "$GITHUB_REPOSITORY" --label "$HEAL_LABEL" --state open --base "$PR_BASE" \
             --json number,headRefName,url --jq 'sort_by(.number) | first | select(. != null) | "\(.number) \(.headRefName) \(.url)"')"
           if [ -n "$pr" ]; then
             read -r number branch url <<< "$pr"
@@ -1159,9 +1171,9 @@ jobs:
               echo "branch=$branch"
               echo "url=$url"
             } >> "$GITHUB_OUTPUT"
-            echo "Open auto-heal PR #$number ($url): pushing this run to $branch instead of opening a new PR."
+            echo "Open $HEAL_LABEL PR #$number ($url): pushing this run to $branch instead of opening a new PR."
           else
-            echo "No open auto-heal PR targets $PR_BASE; a new one will be opened."
+            echo "No open $HEAL_LABEL PR targets $PR_BASE; a new one will be opened."
           fi
 
       - name: Open or update pull request
@@ -1169,11 +1181,11 @@ jobs:
         if: steps.changes.outputs.changed == 'true'
         uses: peter-evans/create-pull-request@5f6978faf089d4d20b00c7766989d076bb2fc7f1 # v8.1.1
         with:
-          branch: ${{ steps.existing.outputs.branch || format('auto-heal/{0}', github.run_id) }}
+          branch: ${{ steps.existing.outputs.branch || format('{0}/{1}', inputs.heal_label || 'auto-heal', github.run_id) }}
           base: ${{ github.head_ref || github.ref_name }}
           title: "Auto-heal: repair failing tests"
           body-path: PR_BODY.md
-          labels: auto-heal
+          labels: ${{ inputs.heal_label || 'auto-heal' }}
           commit-message: "test: auto-heal failing tests (run ${{ github.run_id }})"
           delete-branch: true
           # A locator that now points to an element with another role or name: a draft, also when this run updates an

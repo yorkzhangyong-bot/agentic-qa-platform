@@ -56,6 +56,19 @@
 #                    runs Playwright's without the rules, with a task that names no platform convention; around them,
 #                    with generator playwright only, playwright-agent-files.sh record and check; the provenance goes to
 #                    results/provenance.json; no other step, and nothing in test-and-heal.yml, depends on it.
+#   heal_label input  test-and-heal.yml: heal_label is an optional string, auto-heal by default, and an empty value
+#                    counts as left out; the test job checks it in its second step, before the checkout, byte by byte
+#                    (LC_ALL=C inside the function that compares); the heal job searches for its open pull request by
+#                    it, naming no label itself, and gives it to the pull request as its label and the start of its
+#                    branch name; the rest of that step and the comment on an updated pull request are as before the
+#                    input, and no other job reads it. Replays of the steps' own run blocks, with a stand-in `gh`
+#                    first on the path that logs its arguments and answers `pr list` from prepared files, by the
+#                    --label it was given: the check passes auto-heal, auto-heal-react, a, 0-9 and 50 characters, and
+#                    stops a capital letter, a leading hyphen, a space, _, / and ., and 51 characters, with the
+#                    message that names heal_label; without the setting (left out, empty, or auto-heal written out)
+#                    gh gets the one search it got before the input, word for word, and the open pull request is
+#                    found; with a label of the caller's own, each label finds its own pull request and not the
+#                    other's, and none when only the other's is open.
 #   playwright-agent-files.sh  A seed test the agents' tools created is removed, one the project had stays (tracked or
 #                    not); changes outside the test directory since `record` fail the check (a plan in specs/, a
 #                    changed README, a deleted file, a file changed again), files in results/ and changes from before
@@ -1455,6 +1468,250 @@ then
 else
   bad "generator-input-wiring" "$(cat "$work/generator-input.log")"
 fi
+
+echo
+echo "test-and-heal.yml, heal_label input (auto-heal by default; a label of the caller's own for its heal pull requests)"
+if python3 - "$root/.github/workflows/test-and-heal.yml" > "$work/heal-label-wiring.log" 2>&1 <<'PY'
+import sys
+
+import yaml
+
+workflow = yaml.safe_load(open(sys.argv[1], encoding="utf-8"))
+problems = []
+
+
+def expect(condition, message):
+    if not condition:
+        problems.append(message)
+
+
+LABEL = "${{ inputs.heal_label || 'auto-heal' }}"   # the value every step uses: an empty input counts as left out
+inputs = (workflow.get("on") or workflow.get(True))["workflow_call"]["inputs"]   # YAML 1.1 reads `on` as true
+declared = inputs.get("heal_label") or {}
+expect(declared.get("type") == "string" and declared.get("default") == "auto-heal" and not declared.get("required"),
+       f"the heal_label input must be an optional string, default auto-heal: {declared}")
+jobs = workflow["jobs"]
+steps = jobs["test"]["steps"]
+check = next((s for s in steps if s.get("name") == "Check the heal label"), {})
+checkout = next((n for n, s in enumerate(steps) if str(s.get("uses", "")).startswith("actions/checkout@")), -1)
+expect(len(steps) > 1 and steps[1] is check and checkout > 1,
+       "the test job must check the heal label in its second step, before the checkout")
+expect("if" not in check and check.get("env", {}).get("HEAL_LABEL") == LABEL,
+       f"the check must always run, on the value every step uses: {check.get('if')}, {check.get('env')}")
+# Byte by byte, whatever the runner's locale: in some locales [a-z] also matches capital letters.
+expect('label_ok() ( LC_ALL=C; [[ "$1" =~ ^[a-z0-9][a-z0-9-]{0,49}$ ]] )' in check.get("run", "")
+       and 'label_ok "$HEAL_LABEL" || {' in check.get("run", ""),
+       "the check must compare the label with LC_ALL=C set inside the function that compares")
+heal = jobs["heal"]
+expect(heal.get("env", {}).get("HEAL_LABEL") == LABEL, f"the heal job's HEAL_LABEL: {heal.get('env', {}).get('HEAL_LABEL')}")
+search = next((s for s in heal["steps"] if s.get("id") == "existing"), {})
+expect(search.get("name") == "Look for an open auto-heal pull request"
+       and search.get("if") == "steps.changes.outputs.changed == 'true'"
+       and search.get("env") == {"GH_TOKEN": "${{ github.token }}"},
+       f"the search must keep its name, its if and its token: {search.get('name')}, {search.get('if')}, {search.get('env')}")
+expect('--label "$HEAL_LABEL"' in search.get("run", "") and "auto-heal" not in search.get("run", ""),
+       "the search must ask for $HEAL_LABEL and name no label itself")
+pull_request = next((s for s in heal["steps"] if s.get("id") == "pr"), {})
+for key, value in {
+        "branch": "${{ steps.existing.outputs.branch || format('{0}/{1}', inputs.heal_label || 'auto-heal', github.run_id) }}",
+        "labels": LABEL,
+        # The rest as it was before the input:
+        "title": "Auto-heal: repair failing tests",
+        "commit-message": "test: auto-heal failing tests (run ${{ github.run_id }})",
+        "body-path": "PR_BODY.md",
+        "delete-branch": True,
+        "draft": "${{ steps.locator_check.outputs.draft == 'true' && 'always-true' || 'false' }}"}.items():
+    expect(pull_request.get("with", {}).get(key) == value,
+           f"the pull-request step's {key}: {pull_request.get('with', {}).get(key)!r}")
+comment = next((s for s in heal["steps"] if s.get("name") == "Comment on the updated pull request"), {})
+expect(comment == {
+    "name": "Comment on the updated pull request",
+    "if": "steps.existing.outputs.number != '' && steps.pr.outputs.pull-request-operation == 'updated'",
+    "env": {"GH_TOKEN": "${{ github.token }}", "NUMBER": "${{ steps.existing.outputs.number }}",
+            "RUN_URL": "${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"},
+    "run": '{\n  echo "### Auto-heal run pushed to this pull request"\n  echo\n'
+           '  echo "Workflow run: $RUN_URL (engine: $ENGINE)"\n  echo\n  cat PR_BODY.md\n} > "$RUNNER_TEMP/pr-comment.md"\n'
+           'gh pr comment "$NUMBER" --repo "$GITHUB_REPOSITORY" --body-file "$RUNNER_TEMP/pr-comment.md"\n',
+}, f"the comment on an updated pull request must stay as it was: {comment}")
+# Only the test job's check and the heal job read the input.
+for name, job in jobs.items():
+    if name not in ("test", "heal"):
+        text = yaml.safe_dump(job)
+        expect("heal_label" not in text and "HEAL_LABEL" not in text, f"job {name} must not read the heal label")
+expect([s.get("name") for s in steps if "heal_label" in yaml.safe_dump(s)] == ["Check the heal label"],
+       "in the test job, only the check may read the heal label")
+print("\n".join(problems))
+sys.exit(1 if problems else 0)
+PY
+then
+  ok "heal-label-wiring"
+else
+  bad "heal-label-wiring" "$(cat "$work/heal-label-wiring.log")"
+fi
+# Replays: each takes a step's own run block from the workflow and runs it as GitHub Actions does, with a stand-in
+# `gh` first on the path. The stand-in appends each call's arguments to a log and answers `pr list` from the files
+# the test prepares, by the --label it was given.
+hl="$work/heal-label"
+mkdir -p "$hl/bin"
+cat > "$hl/bin/gh" <<'STANDIN'
+#!/usr/bin/env bash
+# Stand-in for gh. One line of $GH_STANDIN/calls per call: each argument, ended by a unit separator.
+printf '%s\037' "$@" >> "$GH_STANDIN/calls"
+echo >> "$GH_STANDIN/calls"
+label=""
+prev=""
+for arg in "$@"; do
+  if [ "$prev" = --label ]; then label="$arg"; fi
+  prev="$arg"
+done
+case "$1 $2" in
+  "pr list") if [ -f "$GH_STANDIN/pr-list/$label" ]; then cat "$GH_STANDIN/pr-list/$label"; fi ;;
+  *) echo "gh stand-in: unexpected call: $*" >&2; exit 1 ;;
+esac
+STANDIN
+chmod +x "$hl/bin/gh"
+cat > "$hl/replay.py" <<'PY'
+"""replay.py <test-and-heal.yml> <work folder> <test>: one replay of the heal_label steps; exit code 0 when it holds."""
+import os
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+import yaml
+
+workflow = yaml.safe_load(open(sys.argv[1], encoding="utf-8"))
+hl, test = Path(sys.argv[2]), sys.argv[3]
+inputs = (workflow.get("on") or workflow.get(True))["workflow_call"]["inputs"]   # YAML 1.1 reads `on` as true
+jobs = workflow["jobs"]
+BASH = shutil.which("bash") or "bash"
+LABEL = "${{ inputs.heal_label || 'auto-heal' }}"
+SEARCH = "Look for an open auto-heal pull request"
+SEARCH_IF = "steps.changes.outputs.changed == 'true'"
+REPOSITORY, BASE = "acme/shop", "main"
+THEIRS = "7 auto-heal/1001 https://github.com/acme/shop/pull/7"                # what `gh pr list` prints with the
+MINE = "9 auto-heal-react/1002 https://github.com/acme/shop/pull/9"           # search's --jq: number, branch, URL
+problems = []
+
+
+def expect(condition, message):
+    if not condition:
+        problems.append(message)
+
+
+def run(step, folder, env):
+    """A step's run block as GitHub Actions runs it with `shell: bash`: (exit code, what it printed)."""
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / "step.sh").write_bytes(step["run"].encode())
+    proc = subprocess.run([BASH, "--noprofile", "--norc", "-eo", "pipefail", str(folder / "step.sh")],
+                          capture_output=True, text=True, env=env)
+    return proc.returncode, proc.stdout + proc.stderr
+
+
+def holds(condition, heal_label):
+    """A step's `if` in a run whose healer changed files. heal-label-wiring pins the expression word for word."""
+    if condition == SEARCH_IF:
+        return True
+    raise SystemExit(f"an `if` this replay cannot compute: {condition}")
+
+
+def search_call(label):
+    """The search for an open heal pull request as it was before the input, argument by argument, for a label."""
+    return ["pr", "list", "--repo", REPOSITORY, "--label", label, "--state", "open", "--base", BASE,
+            "--json", "number,headRefName,url",
+            "--jq", r'sort_by(.number) | first | select(. != null) | "\(.number) \(.headRefName) \(.url)"']
+
+
+def replay(case, names, heal_label, prs):
+    """Runs the named steps of the heal job in a fresh folder, each only when its `if` holds, for a caller's
+    heal_label (None: left out) and the open pull requests per label: (the calls the stand-in gh got, the outputs
+    the steps wrote, [(step, exit code, what it printed)])."""
+    folder = hl / f"{test}-{case}"
+    shutil.rmtree(folder, ignore_errors=True)
+    (folder / "pr-list").mkdir(parents=True)
+    for label, line in prs.items():
+        (folder / "pr-list" / label).write_bytes(f"{line}\n".encode())
+    (folder / "calls").write_bytes(b"")
+    (folder / "output").write_bytes(b"")
+    if heal_label is None:
+        heal_label = (inputs.get("heal_label") or {}).get("default", "")
+    env = {key: value for key, value in os.environ.items() if key != "HEAL_LABEL"}
+    env.update(PATH=f"{hl / 'bin'}{os.pathsep}{os.environ['PATH']}", GH_STANDIN=str(folder), GH_TOKEN="token",
+               GITHUB_REPOSITORY=REPOSITORY, PR_BASE=BASE, GITHUB_OUTPUT=str(folder / "output"))
+    if jobs["heal"].get("env", {}).get("HEAL_LABEL") == LABEL:   # as the job's env computes it
+        env["HEAL_LABEL"] = heal_label or "auto-heal"
+    ran = []
+    for name in names:
+        step = next((s for s in jobs["heal"]["steps"] if s.get("name") == name), None)
+        if step is None:
+            expect(False, f"{case}: the heal job has no step '{name}'")
+        elif holds(step.get("if"), heal_label):
+            ran.append((name, *run(step, folder, env)))
+    calls = [line.split("\x1f")[:-1] for line in (folder / "calls").read_text(encoding="utf-8").splitlines()]
+    outputs = dict(line.split("=", 1) for line in (folder / "output").read_text(encoding="utf-8").splitlines())
+    return calls, outputs, ran
+
+
+def found(case, label, line, outputs, ran):
+    """The search must have ended well, with the pull request of `line` in its outputs, or with none for no line."""
+    code, text = ran[-1][1:] if ran else (None, "the search did not run")
+    if line:
+        number, branch, url = line.split()
+        expect(code == 0 and outputs == {"number": number, "branch": branch, "url": url}
+               and f"Open {label} PR #{number} ({url}): pushing this run to {branch} instead of opening a new PR." in text,
+               f"{case}: the search must find pull request #{number} and say so: exit {code}, {outputs}\n{text}")
+    else:
+        expect(code == 0 and outputs == {} and f"No open {label} PR targets {BASE}; a new one will be opened." in text,
+               f"{case}: the search must find no pull request and say so: exit {code}, {outputs}\n{text}")
+
+
+def check():
+    step = next((s for s in jobs["test"]["steps"] if s.get("name") == "Check the heal label"), None)
+    if step is None:
+        return expect(False, "the test job has no step 'Check the heal label'")
+    for value in ("auto-heal", "auto-heal-react", "a", "0-9", "a" * 50):
+        code, text = run(step, hl / test, dict(os.environ, HEAL_LABEL=value))
+        expect(code == 0, f"'{value}' must pass: exit {code}\n{text}")
+    for value in ("Auto-Heal", "-heal", "auto heal", "auto_heal", "auto/heal", "auto.heal", "a" * 51):
+        code, text = run(step, hl / test, dict(os.environ, HEAL_LABEL=value))
+        expect(code == 1 and "::error::heal_label must be" in text and f"got '{value}'" in text,
+               f"'{value}' must stop the job with the message that names heal_label: exit {code}\n{text}")
+
+
+def default_search():
+    for case, heal_label in (("left-out", None), ("empty", ""), ("written-out", "auto-heal")):
+        calls, outputs, ran = replay(case, (SEARCH,), heal_label, {"auto-heal": THEIRS, "auto-heal-react": MINE})
+        expect(calls == [search_call("auto-heal")],
+               f"{case}: gh must get the one search it got before the input, word for word:\n{calls}")
+        found(case, "auto-heal", THEIRS, outputs, ran)
+
+
+def own_search():
+    both = {"auto-heal": THEIRS, "auto-heal-react": MINE}
+    for case, heal_label, prs, line in (("both-open-own-label", "auto-heal-react", both, MINE),
+                                        ("both-open-default-label", None, both, THEIRS),
+                                        ("only-the-default-open", "auto-heal-react", {"auto-heal": THEIRS}, None),
+                                        ("only-the-own-open", None, {"auto-heal-react": MINE}, None)):
+        label = heal_label or "auto-heal"
+        calls, outputs, ran = replay(case, (SEARCH,), heal_label, prs)
+        expect(calls == [search_call(label)], f"{case}: the search must ask for {label} only:\n{calls}")
+        found(case, label, line, outputs, ran)
+
+
+if test != "heal-label-check":
+    expect(jobs["heal"].get("env", {}).get("HEAL_LABEL") == LABEL,
+           f"the heal job's HEAL_LABEL must be {LABEL}: {jobs['heal'].get('env', {}).get('HEAL_LABEL')}")
+{"heal-label-check": check, "heal-label-default-search": default_search, "heal-label-own-search": own_search}[test]()
+print("\n".join(problems))
+sys.exit(1 if problems else 0)
+PY
+for name in heal-label-check heal-label-default-search heal-label-own-search; do
+  if python3 "$hl/replay.py" "$root/.github/workflows/test-and-heal.yml" "$hl" "$name" > "$hl/$name.log" 2>&1; then
+    ok "$name"
+  else
+    bad "$name" "$(cat "$hl/$name.log")"
+  fi
+done
 
 echo
 echo "playwright-agent-files.sh (generator: playwright: the seed test, and nothing changed outside the test directory)"
