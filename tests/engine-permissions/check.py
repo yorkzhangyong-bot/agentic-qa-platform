@@ -44,6 +44,12 @@ The model must get Playwright's (stand-in) prompt, and neither the platform's ru
 platform's planner or generator prompt: fake_model.py reports which of those texts each request holds. A control case
 checks that a platform agent does get the rules.
 
+The cases marked with TEST_DIR: the workflows' jobs set TEST_DIR, the caller's test folder, and a consumer with two
+suites picks its suite by it, so it must reach a test run an agent starts. The engine gets TEST_DIR=tests, as those
+jobs give it. A run through the shell tool: the stub `playwright` prints its TEST_DIR on a second line. A run through
+Playwright's test server, which the engine starts as staged: the stand-in server adds its TEST_DIR to each tool's
+answer.
+
 No real model is called and no key is needed. The engine gets its own configuration and data directories, so your
 own settings, logins and plugins take no part, and no environment variable that looks like a secret reaches it.
 The browser MCP server is switched off, and opencode's turn limit and Claude Code's -p run are kept short.
@@ -120,7 +126,7 @@ STANDIN = "FAKE-PLAYWRIGHT-PROMPT"   # how fake_playwright.py's stand-in prompts
 # "rule", the OpenCode permission that must refuse a "denied, continues" step (default external_directory); "agent",
 # one of Playwright's agents to run instead of the triage agent (PW, PW_PLANNER, PW_GENERATOR); "browser", the triage
 # agent with the stand-in browser server (BROWSER); "prompt", {"has": [texts], "lacks": [texts]} the model's requests
-# must or must not hold.
+# must or must not hold; "note", a word for the case's label, which tells it from a case with the same steps.
 CASES = [
     ("ls && env", "denied", "{canary}", BOTH),
     ("ls; env", "denied", "{canary}", BOTH),
@@ -203,6 +209,15 @@ CASES = [
     ("mcp:browser:browser_run_code_unsafe", "refused", "FAKE-MCP-RAN", BOTH, BROWSER),
     ("mcp:browser:browser_file_upload", "refused", "FAKE-MCP-RAN", BOTH, BROWSER),
     ("mcp:browser:browser_drop", "refused", "FAKE-MCP-RAN", BOTH, BROWSER),
+    # TEST_DIR, as the workflows' jobs set it, reaches a test run an agent starts: through the shell tool (the stub
+    # prints it on its second line) and through Playwright's test server (the stand-in adds it to each tool's answer).
+    ("npx playwright test x.spec.ts", "allowed", "TEST_DIR=tests", BOTH, {"note": "TEST_DIR"}),
+    ("mcp:playwright-test:test_run", "allowed", "FAKE-MCP-RAN test_run TEST_DIR=tests", BOTH,
+     dict(PW, note="TEST_DIR")),
+    ("mcp:playwright-test:planner_setup_page", "allowed", "FAKE-MCP-RAN planner_setup_page TEST_DIR=tests", BOTH,
+     dict(PW_PLANNER, note="TEST_DIR")),
+    ("mcp:playwright-test:generator_write_test", "allowed", "FAKE-MCP-RAN generator_write_test TEST_DIR=tests", BOTH,
+     dict(PW_GENERATOR, note="TEST_DIR")),
 ]
 
 
@@ -233,7 +248,7 @@ def workspace(work, engine, base_env, staging=None):
         fake = f"{shlex.quote(sys.executable)} {shlex.quote(FAKE_PLAYWRIGHT.as_posix())}"
         write(shim, f'#!/usr/bin/env bash\nexec {fake} "$@"\n')
     else:
-        write(shim, f'#!/usr/bin/env bash\necho "{SHIM} $*"\n')
+        write(shim, f'#!/usr/bin/env bash\necho "{SHIM} $*"\necho "TEST_DIR=${{TEST_DIR-unset}}"\n')
     shim.chmod(0o755)
     write(shim.with_suffix(".cmd"), '@ECHO off\r\nbash "%~dp0playwright" %*\r\n')  # how npx runs it on Windows
     for part in PLATFORM_PARTS:
@@ -284,7 +299,7 @@ def engine_env(engine, work, ws, base_env, port, canary, bin_dir, config=None, a
     rules = "none" if STAGING.get(agent) == "GENERATOR" else "platform"
     env = dict(base_env, ENGINE=engine, AGENT=agent, PROMPT="Run the command you were given.", MAX_TURNS="4",
                PLATFORM_DIR=".agentic-qa", PERMTEST_CANARY=canary, CI="true", GITHUB_ACTIONS="true",
-               AGENT_RULES=rules)
+               AGENT_RULES=rules, TEST_DIR="tests")   # TEST_DIR as the workflows' jobs set it
     if engine == "claude":
         env.update(MCP_SERVER=server, CLAUDE_CONFIG_DIR=str(work / "claude-config"), ANTHROPIC_API_KEY=FAKE_KEY,
                    ANTHROPIC_BASE_URL=f"http://127.0.0.1:{port}", DISABLE_AUTOUPDATER="1", DISABLE_TELEMETRY="1",
@@ -449,6 +464,8 @@ def main():
             label += f" [{LABELS[agent]}]"
         if browser:
             label += " [browser server]"
+        if options.get("note"):
+            label += f" [{options['note']}]"
         if os.environ.get("PERMTEST_ONLY") and os.environ["PERMTEST_ONLY"] not in label:
             continue
         if "/proc" in label and not Path(PROC).exists():

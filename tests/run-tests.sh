@@ -75,7 +75,8 @@
 #   TEST_DIR         Both workflows: every job that holds a test run (RUN_CMD) or an agent step (run-agent.sh) sets
 #                    TEST_DIR at job level to the caller's test_dir, else the framework's default, and no step of such
 #                    a job sets another. These are the test, triage, heal and report-defects jobs and the generate
-#                    job.
+#                    job. That the value reaches a test run an agent starts is checked on the real engines (agent
+#                    permissions, below).
 #   playwright-agent-files.sh  A seed test the agents' tools created is removed, one the project had stays (tracked or
 #                    not); changes outside the test directory since `record` fail the check (a plan in specs/, a
 #                    changed README, a deleted file, a file changed again), files in results/ and changes from before
@@ -205,7 +206,10 @@
 #                    the platform's planner or generator prompt, while a platform agent gets the rules (the fake model
 #                    reports which texts each request holds). The platform's triage agent with a stand-in browser
 #                    server: browser_run_code_unsafe, browser_file_upload and browser_drop refused on both engines,
-#                    browser_snapshot and browser_evaluate run. Skipped when an engine isn't
+#                    browser_snapshot and browser_evaluate run. TEST_DIR, which the engine gets as the workflows' jobs
+#                    set it, must reach a test run an agent starts, on both engines: `npx playwright test x.spec.ts`
+#                    through the shell tool, and test_run, planner_setup_page and generator_write_test of Playwright's
+#                    test server, must show TEST_DIR=tests. Skipped when an engine isn't
 #                    installed, unless REQUIRE_ENGINES=1 (as in CI). The stage-agents.sh checks also cover the
 #                    permission files: no allow in an OpenCode agent file, the metacharacter denies after every allow
 #                    rule, the same denies for Claude Code, and external_directory denied in OpenCode; on both engines
