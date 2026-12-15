@@ -63,8 +63,9 @@
 #                    branch name; right after the platform checkout, only for a label other than auto-heal, it checks
 #                    that the repository has the label, with its own token and never past a failure, and no later
 #                    step that opens, updates or comments on a pull request runs after a failure; no other run block
-#                    names `gh label`; the rest of the pull-request step and the comment on an updated pull request
-#                    are as before the input, and no other job reads it. Replays of the steps' own run blocks, with a
+#                    names `gh label`; the pull-request step as a whole, but for its branch and its label, and the
+#                    comment on an updated pull request are as before the input; no other job reads the input, nor
+#                    the test job's own keys. Replays of the steps' own run blocks, with a
 #                    stand-in `gh` first on the path that logs its arguments and answers `pr list` and `label list`
 #                    from prepared files, `pr list` by the --label it was given: the check passes auto-heal,
 #                    auto-heal-react, a, 0-9 and 50 characters, and stops a capital letter, a leading hyphen, a space,
@@ -1551,18 +1552,24 @@ labels_named = [f"{name}: {s.get('name')}" for name, job in jobs.items() for s i
                 if "gh label" in str(s.get("run", ""))]
 expect(labels_named == ["heal: Check that the heal label exists"],
        f"only the label check may run gh label: {labels_named}")
+# The pull-request step as a whole: as it was before the input, but for its branch and its label.
 pull_request = next((s for s in heal["steps"] if s.get("id") == "pr"), {})
-for key, value in {
+expect(pull_request == {
+    "name": "Open or update pull request",
+    "id": "pr",
+    "if": "steps.changes.outputs.changed == 'true'",
+    "uses": "peter-evans/create-pull-request@5f6978faf089d4d20b00c7766989d076bb2fc7f1",
+    "with": {
         "branch": "${{ steps.existing.outputs.branch || format('{0}/{1}', inputs.heal_label || 'auto-heal', github.run_id) }}",
         "labels": LABEL,
         # The rest as it was before the input:
+        "base": "${{ github.head_ref || github.ref_name }}",
         "title": "Auto-heal: repair failing tests",
-        "commit-message": "test: auto-heal failing tests (run ${{ github.run_id }})",
         "body-path": "PR_BODY.md",
+        "commit-message": "test: auto-heal failing tests (run ${{ github.run_id }})",
         "delete-branch": True,
-        "draft": "${{ steps.locator_check.outputs.draft == 'true' && 'always-true' || 'false' }}"}.items():
-    expect(pull_request.get("with", {}).get(key) == value,
-           f"the pull-request step's {key}: {pull_request.get('with', {}).get(key)!r}")
+        "draft": "${{ steps.locator_check.outputs.draft == 'true' && 'always-true' || 'false' }}"},
+}, f"the pull-request step must be as it was before the input, but for its branch and its label: {pull_request}")
 comment = next((s for s in heal["steps"] if s.get("name") == "Comment on the updated pull request"), {})
 expect(comment == {
     "name": "Comment on the updated pull request",
@@ -1580,6 +1587,9 @@ for name, job in jobs.items():
         expect("heal_label" not in text and "HEAL_LABEL" not in text, f"job {name} must not read the heal label")
 expect([s.get("name") for s in steps if "heal_label" in yaml.safe_dump(s)] == ["Check the heal label"],
        "in the test job, only the check may read the heal label")
+own = yaml.safe_dump({key: value for key, value in jobs["test"].items() if key != "steps"})
+expect("heal_label" not in own and "HEAL_LABEL" not in own,
+       "the test job's own keys, its env among them, must not read the heal label")
 print("\n".join(problems))
 sys.exit(1 if problems else 0)
 PY
