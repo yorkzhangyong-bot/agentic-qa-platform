@@ -60,15 +60,18 @@
 #                    counts as left out; the test job checks it in its second step, before the checkout, byte by byte
 #                    (LC_ALL=C inside the function that compares); the heal job searches for its open pull request by
 #                    it, naming no label itself, and gives it to the pull request as its label and the start of its
-#                    branch name; the rest of that step and the comment on an updated pull request are as before the
-#                    input, and no other job reads it. Replays of the steps' own run blocks, with a stand-in `gh`
-#                    first on the path that logs its arguments and answers `pr list` from prepared files, by the
-#                    --label it was given: the check passes auto-heal, auto-heal-react, a, 0-9 and 50 characters, and
-#                    stops a capital letter, a leading hyphen, a space, _, / and ., and 51 characters, with the
-#                    message that names heal_label; without the setting (left out, empty, or auto-heal written out)
-#                    gh gets the one search it got before the input, word for word, and the open pull request is
-#                    found; with a label of the caller's own, each label finds its own pull request and not the
-#                    other's, and none when only the other's is open.
+#                    branch name; right before the search it creates a missing label, only for a label other than
+#                    auto-heal; the rest of the pull-request step and the comment on an updated pull request are as
+#                    before the input, and no other job reads it. Replays of the steps' own run blocks, with a
+#                    stand-in `gh` first on the path that logs its arguments and answers `pr list` and `label list`
+#                    from prepared files, `pr list` by the --label it was given: the check passes auto-heal,
+#                    auto-heal-react, a, 0-9 and 50 characters, and stops a capital letter, a leading hyphen, a space,
+#                    _, / and ., and 51 characters, with the message that names heal_label; without the setting (left
+#                    out, empty, or auto-heal written out) no label step runs, gh gets the one search it got before
+#                    the input, word for word, and no label call, and the open pull request is found; with a label of
+#                    the caller's own, each label finds its own pull request and not the other's, and none when only
+#                    the other's is open; the label is created only when the list does not hold it, and a failed list
+#                    or creation is a warning, never a failed job.
 #   playwright-agent-files.sh  A seed test the agents' tools created is removed, one the project had stays (tracked or
 #                    not); changes outside the test directory since `record` fail the check (a plan in specs/, a
 #                    changed README, a deleted file, a file changed again), files in results/ and changes from before
@@ -1511,6 +1514,11 @@ expect(search.get("name") == "Look for an open auto-heal pull request"
        f"the search must keep its name, its if and its token: {search.get('name')}, {search.get('if')}, {search.get('env')}")
 expect('--label "$HEAL_LABEL"' in search.get("run", "") and "auto-heal" not in search.get("run", ""),
        "the search must ask for $HEAL_LABEL and name no label itself")
+create = next((s for s in heal["steps"] if s.get("name") == "Create the heal label if it is missing"), {})
+place = heal["steps"].index(search) if search in heal["steps"] else 0
+expect(place > 0 and heal["steps"][place - 1] is create, "the label's creation must come right before the search")
+expect(create.get("if") == "steps.changes.outputs.changed == 'true' && (inputs.heal_label || 'auto-heal') != 'auto-heal'",
+       f"the label's creation must run on the search's condition and only for a label other than auto-heal: {create.get('if')}")
 pull_request = next((s for s in heal["steps"] if s.get("id") == "pr"), {})
 for key, value in {
         "branch": "${{ steps.existing.outputs.branch || format('{0}/{1}', inputs.heal_label || 'auto-heal', github.run_id) }}",
@@ -1549,8 +1557,8 @@ else
   bad "heal-label-wiring" "$(cat "$work/heal-label-wiring.log")"
 fi
 # Replays: each takes a step's own run block from the workflow and runs it as GitHub Actions does, with a stand-in
-# `gh` first on the path. The stand-in appends each call's arguments to a log and answers `pr list` from the files
-# the test prepares, by the --label it was given.
+# `gh` first on the path. The stand-in appends each call's arguments to a log and answers `pr list` and `label list`
+# from the files the test prepares: `pr list` by the --label it was given.
 hl="$work/heal-label"
 mkdir -p "$hl/bin"
 cat > "$hl/bin/gh" <<'STANDIN'
@@ -1566,6 +1574,13 @@ for arg in "$@"; do
 done
 case "$1 $2" in
   "pr list") if [ -f "$GH_STANDIN/pr-list/$label" ]; then cat "$GH_STANDIN/pr-list/$label"; fi ;;
+  "label list")
+    if [ ! -f "$GH_STANDIN/labels" ]; then echo "HTTP 502: Server Error" >&2; exit 1; fi
+    cat "$GH_STANDIN/labels"
+    ;;
+  "label create")
+    if [ -e "$GH_STANDIN/label-create-fails" ]; then echo "HTTP 403: Resource not accessible by integration" >&2; exit 1; fi
+    ;;
   *) echo "gh stand-in: unexpected call: $*" >&2; exit 1 ;;
 esac
 STANDIN
@@ -1586,8 +1601,9 @@ inputs = (workflow.get("on") or workflow.get(True))["workflow_call"]["inputs"]  
 jobs = workflow["jobs"]
 BASH = shutil.which("bash") or "bash"
 LABEL = "${{ inputs.heal_label || 'auto-heal' }}"
-SEARCH = "Look for an open auto-heal pull request"
+CREATE, SEARCH = "Create the heal label if it is missing", "Look for an open auto-heal pull request"
 SEARCH_IF = "steps.changes.outputs.changed == 'true'"
+CREATE_IF = SEARCH_IF + " && (inputs.heal_label || 'auto-heal') != 'auto-heal'"
 REPOSITORY, BASE = "acme/shop", "main"
 THEIRS = "7 auto-heal/1001 https://github.com/acme/shop/pull/7"                # what `gh pr list` prints with the
 MINE = "9 auto-heal-react/1002 https://github.com/acme/shop/pull/9"           # search's --jq: number, branch, URL
@@ -1609,9 +1625,13 @@ def run(step, folder, env):
 
 
 def holds(condition, heal_label):
-    """A step's `if` in a run whose healer changed files. heal-label-wiring pins the expression word for word."""
+    """A step's `if` in a run whose healer changed files, computed as GitHub does: an empty heal_label falls back to
+    auto-heal, and two strings are compared without regard to case. heal-label-wiring pins both expressions word for
+    word, so a changed one fails there before it is read wrongly here."""
     if condition == SEARCH_IF:
         return True
+    if condition == CREATE_IF:
+        return (heal_label or "auto-heal").lower() != "auto-heal"
     raise SystemExit(f"an `if` this replay cannot compute: {condition}")
 
 
@@ -1622,15 +1642,19 @@ def search_call(label):
             "--jq", r'sort_by(.number) | first | select(. != null) | "\(.number) \(.headRefName) \(.url)"']
 
 
-def replay(case, names, heal_label, prs):
+def replay(case, names, heal_label, prs=None, labels=None, create_fails=False):
     """Runs the named steps of the heal job in a fresh folder, each only when its `if` holds, for a caller's
-    heal_label (None: left out) and the open pull requests per label: (the calls the stand-in gh got, the outputs
-    the steps wrote, [(step, exit code, what it printed)])."""
+    heal_label (None: left out), the open pull requests per label and the repository's labels (None: the list
+    fails): (the calls the stand-in gh got, the outputs the steps wrote, [(step, exit code, what it printed)])."""
     folder = hl / f"{test}-{case}"
     shutil.rmtree(folder, ignore_errors=True)
     (folder / "pr-list").mkdir(parents=True)
-    for label, line in prs.items():
+    for label, line in (prs or {}).items():
         (folder / "pr-list" / label).write_bytes(f"{line}\n".encode())
+    if labels is not None:
+        (folder / "labels").write_bytes("".join(f"{label}\n" for label in labels).encode())
+    if create_fails:
+        (folder / "label-create-fails").write_bytes(b"")
     (folder / "calls").write_bytes(b"")
     (folder / "output").write_bytes(b"")
     if heal_label is None:
@@ -1680,9 +1704,11 @@ def check():
 
 def default_search():
     for case, heal_label in (("left-out", None), ("empty", ""), ("written-out", "auto-heal")):
-        calls, outputs, ran = replay(case, (SEARCH,), heal_label, {"auto-heal": THEIRS, "auto-heal-react": MINE})
+        calls, outputs, ran = replay(case, (CREATE, SEARCH), heal_label, {"auto-heal": THEIRS, "auto-heal-react": MINE})
+        expect([name for name, _, _ in ran] == [SEARCH],
+               f"{case}: the search must run, and no label step: {[name for name, _, _ in ran]}")
         expect(calls == [search_call("auto-heal")],
-               f"{case}: gh must get the one search it got before the input, word for word:\n{calls}")
+               f"{case}: gh must get the one search it got before the input, word for word, and no label call:\n{calls}")
         found(case, "auto-heal", THEIRS, outputs, ran)
 
 
@@ -1698,14 +1724,34 @@ def own_search():
         found(case, label, line, outputs, ran)
 
 
+def created():
+    label = "auto-heal-react"
+    for case, labels, create_fails, creations, said in (
+            ("listed", ["bug", "auto-heal", label], False, 0, f"The label {label} exists."),
+            ("not-listed", ["bug", "auto-heal", f"{label}-2"], False, 1, f"Created the label {label}."),
+            ("list-fails", None, False, 0,
+             f"::warning::Could not list the repository's labels, so a missing {label} label was not created."),
+            ("creation-fails", ["bug"], True, 1, f"::warning::Could not create the label {label}.")):
+        calls, _, ran = replay(case, (CREATE,), label, labels=labels, create_fails=create_fails)
+        if not ran:
+            expect(False, f"{case}: the step must run for {label}")
+            continue
+        code, text = ran[0][1:]
+        expect(code == 0 and said in text, f"{case}: the step must say '{said}' and end with exit code 0: exit {code}\n{text}")
+        expect(len(calls) == 1 + creations and calls[0][:4] == ["label", "list", "--repo", REPOSITORY]
+               and all(call[:5] == ["label", "create", label, "--repo", REPOSITORY] for call in calls[1:]),
+               f"{case}: gh must get one label list and {creations} label create with that name:\n{calls}")
+
+
 if test != "heal-label-check":
     expect(jobs["heal"].get("env", {}).get("HEAL_LABEL") == LABEL,
            f"the heal job's HEAL_LABEL must be {LABEL}: {jobs['heal'].get('env', {}).get('HEAL_LABEL')}")
-{"heal-label-check": check, "heal-label-default-search": default_search, "heal-label-own-search": own_search}[test]()
+{"heal-label-check": check, "heal-label-default-search": default_search, "heal-label-own-search": own_search,
+ "heal-label-created": created}[test]()
 print("\n".join(problems))
 sys.exit(1 if problems else 0)
 PY
-for name in heal-label-check heal-label-default-search heal-label-own-search; do
+for name in heal-label-check heal-label-default-search heal-label-own-search heal-label-created; do
   if python3 "$hl/replay.py" "$root/.github/workflows/test-and-heal.yml" "$hl" "$name" > "$hl/$name.log" 2>&1; then
     ok "$name"
   else

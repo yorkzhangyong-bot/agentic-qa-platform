@@ -77,7 +77,7 @@ on:
         type: string
         default: platform
       heal_label:
-        description: Label of this caller's heal pull requests, and the start of their branch names (<heal_label>/<run_id>). The heal job reuses an open pull request only when it has this label and the same base branch. Give each test-and-heal caller of a repository its own label, so that their heal pull requests never mix. Lowercase letters, digits and hyphens, at most 50; empty means auto-heal.
+        description: Label of this caller's heal pull requests, and the start of their branch names (<heal_label>/<run_id>). The heal job reuses an open pull request only when it has this label and the same base branch. A label other than auto-heal is created when the repository does not have it. Give each test-and-heal caller of a repository its own label, so that their heal pull requests never mix. Lowercase letters, digits and hyphens, at most 50; empty means auto-heal.
         type: string
         default: auto-heal
       defect_max_turns:
@@ -1155,6 +1155,21 @@ jobs:
             if git ls-files --error-unmatch -- "$p" > /dev/null 2>&1; then git checkout -- "$p"; fi
           done
           git status --short
+
+      - name: Create the heal label if it is missing
+        if: steps.changes.outputs.changed == 'true' && (inputs.heal_label || 'auto-heal') != 'auto-heal'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if ! labels="$(gh label list --repo "$GITHUB_REPOSITORY" --limit 1000 --json name --jq '.[].name')"; then
+            echo "::warning::Could not list the repository's labels, so a missing $HEAL_LABEL label was not created."
+          elif grep -qixF -- "$HEAL_LABEL" <<< "$labels"; then
+            echo "The label $HEAL_LABEL exists."
+          elif gh label create "$HEAL_LABEL" --repo "$GITHUB_REPOSITORY" --description "Heal pull requests of agentic-qa-platform" > /dev/null; then
+            echo "Created the label $HEAL_LABEL."
+          else
+            echo "::warning::Could not create the label $HEAL_LABEL."
+          fi
 
       - name: Look for an open auto-heal pull request
         id: existing
