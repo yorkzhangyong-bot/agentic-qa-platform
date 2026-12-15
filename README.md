@@ -448,6 +448,9 @@ How it runs:
     agent wrote no `results/triage.json`, or the file classifies none of the failures. If it classifies only some
     of them, a warning says so.
 - **`heal`** runs only if triage found `SELECTOR_DRIFT` items. It gets `contents: write` and `pull-requests: write`.
+  - With a `heal_label` other than `auto-heal`, it checks early, right after the platform's checkout, before
+    anything is installed and before any agent runs, that the repository has the label. When it doesn't, or when
+    the labels can't be read, the job fails there and opens no pull request. It creates no label.
   - For Playwright it restores the failures' `error-context.md` files at the same paths, and nothing else from the
     test run. A test run empties `test-results/`, so they stay until the healer's first run.
   - The job fails if the healer doesn't write its report.
@@ -1397,9 +1400,11 @@ These are **not** detected by the scripts and must be checked by the reviewer (t
       may run, and `gh` must get the one search it got before the input, word for word, and no label call;
     - `heal-label-own-search`: with a label of the caller's own, each label must find its own open pull request and
       not the other's, and none when only the other's is open;
-    - `heal-label-exists`: the check must pass when the list holds the label, in any case, and otherwise fail with
-      an `::error::` that names the label and how to create it, also when the list can't be read; it must create
-      no label, and after it fails no step that looks for, opens, updates or comments on a pull request may run;
+    - `heal-label-exists`: the check must make one `gh label list` call, argument by argument, and pass when the
+      list holds the label, in any case; when it doesn't, fail with an `::error::` that names the label and says
+      how to create it, and when the list can't be read, with an `::error::` that names the label and says that
+      the read failed; it must create no label, and after it fails only five known steps may run, none of which
+      looks for, opens, updates or comments on a pull request;
   - `TEST_DIR` (`test-dir-wiring`): in both workflows, every job that holds a test run or an agent step must set
     `TEST_DIR` at job level to the caller's `test_dir`, else the framework's default, and no step of such a job may
     set another;
