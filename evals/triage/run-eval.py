@@ -12,11 +12,14 @@ workspace built the way the triage job of .github/workflows/test-and-heal.yml se
                                   what Playwright saved for each attempt, as the triage job restores it from the
                                   test-results artifact: the errors, the page snapshot if the case has one, the
                                   test source (not with --no-snapshots)
+    results/app-log.txt           the app's own output, for a case that has one ("app_log"), as the test job keeps it
+                                  with app_start_command (scripts/app-log.sh); not with --no-app-logs
     node_modules/.bin/playwright  replays the recorded result if the agent re-runs the test (there is no app)
     .claude/, .mcp.json or …      staged by scripts/stage-agents.sh, as in CI
 
 The agent runs through scripts/run-agent.sh with the triage step's prompt, turn budget and output file, all read
-from test-and-heal.yml, and its classification in results/triage.json is compared with the case's label.
+from test-and-heal.yml, and its classification in results/triage.json is compared with the case's label. A case with
+an app log gets the prompt that test-and-heal.yml gives when the test job kept one: the prompt plus APP_LOG_PROMPT.
 
 The answer key is kept away from the agent:
 - No file that goes into a workspace may give an answer away (a case's "why", or its test name near a label) or
@@ -36,7 +39,7 @@ The answer key is kept away from the agent:
 
 Usage:
   python3 evals/triage/run-eval.py [--engine claude|opencode] [--model M] [--repeats N] [--jobs N] [--only IDS]
-                                   [--no-snapshots]
+                                   [--no-snapshots] [--no-app-logs]
   python3 evals/triage/run-eval.py --check      validate the cases and the CI prompt; no agent, no API calls
   python3 evals/triage/run-eval.py --dry-run    also build every workspace, without running the agent
 
@@ -231,7 +234,32 @@ def triage_step(workflow=WORKFLOW):
     expected_output = values.get("EXPECTED_OUTPUT", "")
     if not expected_output.startswith("results/"):
         raise EvalError(f"{workflow.name}: unexpected EXPECTED_OUTPUT for triage: {expected_output!r}")
-    return {"prompt": prompt, "max_turns": int(max_turns), "expected_output": expected_output}
+    # The app's output (app_start_command): the step adds APP_LOG_PROMPT to the prompt when the test job kept it.
+    app_log = re.fullmatch(r"\$\{\{ inputs\.app_start_command != '' && '(results/[^']+)' \|\| '' \}\}",
+                           values.get("APP_LOG", ""))
+    app_log_prompt = values.get("APP_LOG_PROMPT", "")
+    run_block = step_run(lines, end, level)
+    if (not app_log or not app_log_prompt or "${{" in app_log_prompt
+            or 'if [ -n "$APP_LOG" ] && [ -s "$APP_LOG" ]; then PROMPT="$PROMPT $APP_LOG_PROMPT"; fi' not in run_block):
+        raise EvalError(f"{workflow.name}: the triage step no longer adds APP_LOG_PROMPT to its prompt when the test "
+                        "job kept the app's output in APP_LOG, as the eval expects")
+    return {"prompt": prompt, "max_turns": int(max_turns), "expected_output": expected_output,
+            "app_log": app_log.group(1), "app_log_prompt": app_log_prompt}
+
+
+def step_run(lines, end, level):
+    """The run: block of the step whose env ends at line index end (its keys at indent level), as one text."""
+    n = end + 1
+    while n < len(lines) and not lines[n].strip():
+        n += 1
+    if n >= len(lines) or indent_of(lines[n]) >= level or not lines[n].strip().startswith("run:"):
+        return ""
+    head, block = lines[n], []
+    for line in lines[n + 1:]:
+        if line.strip() and indent_of(line) <= indent_of(head):
+            break
+        block.append(line.strip())
+    return "\n".join([head.strip().partition(":")[2].strip(), *block])
 
 
 def load_cases(text):
@@ -263,6 +291,8 @@ def load_cases(text):
             errors.append(f"{where}: file must be a path under {TEST_DIR}/")
         if case.get("rerun", "fail") not in ("fail", "pass"):
             errors.append(f"{where}: rerun must be fail or pass")
+        if "app_log" in case and (not isinstance(case["app_log"], str) or not case["app_log"].strip()):
+            errors.append(f"{where}: app_log, if set, must be the text of results/app-log.txt")
         cases.append(case)
     if not cases and not errors:
         errors.append("no cases")
@@ -355,8 +385,9 @@ def workspace_leaks(cases):
 
 
 def generated_leaks(cases, all_cases, project):
-    """Errors for what a case's workspace gets besides the project and the platform: its report's failure text and its
-    error-context.md files. They must give no answer away either, and a case they can't be built from is an error."""
+    """Errors for what a case's workspace gets besides the project and the platform: its report's failure text, its
+    error-context.md files and its app log. They must give no answer away either, and a case they can't be built from
+    is an error."""
     errors = []
     for case in cases:
         try:
@@ -364,7 +395,8 @@ def generated_leaks(cases, all_cases, project):
         except EvalError as exc:
             errors.append(str(exc))
             continue
-        for where, text in (("its report", junit(case, decl, decl_col, error)[1]), *contexts.items()):
+        logs = [("its app log", case["app_log"])] if case.get("app_log") else []
+        for where, text in (("its report", junit(case, decl, decl_col, error)[1]), *contexts.items(), *logs):
             errors += [f"{case['id']}: {where} gives away {case_id}'s answer ({how})"
                        for case_id, how in giveaways(text, all_cases)]
             errors += [f"{case['id']}: {where} mentions {name}, so every run that reads it would be invalid"
@@ -682,10 +714,11 @@ def rerun_shim(case, failure_text):
             f"cat <<'{marker}'\n{output}{marker}\nexit {code}\n")
 
 
-def build_workspace(case, ws, project, engine, model, log, snapshots=True):
+def build_workspace(case, ws, project, engine, model, log, snapshots=True, app_log=None):
     """The workspace of a failed CI run with this one failure; returns its entry in results/failures.json. With
     snapshots, it also gets the error-context.md files Playwright saved for the failure, as the triage job restores
-    them from the test-results artifact."""
+    them from the test-results artifact; with app_log (its path in the workspace), the case's app log, if it has one,
+    as the triage job restores it from the same artifact."""
     ws.mkdir(parents=True)
     for name, (data, mode) in project.items():
         target = ws / name
@@ -713,6 +746,8 @@ def build_workspace(case, ws, project, engine, model, log, snapshots=True):
     if snapshots:  # not committed: in CI they come from the test-results artifact, after the checkout
         for path, content in contexts.items():
             write(ws / path, content)
+    if app_log and case.get("app_log"):  # the same artifact, where the test job keeps it with app_start_command
+        write(ws / app_log, case["app_log"].rstrip("\n") + "\n")
     shim = ws / "node_modules" / ".bin" / "playwright"
     write(shim, rerun_shim(case, failure_text))
     shim.chmod(0o755)
@@ -938,13 +973,15 @@ def run_trial(case, repeat, opts, step, work_dir, bin_dir, project, answer_key):
     login = None
     try:
         with open(run_dir / "agent.log", "w", encoding="utf-8", newline="\n") as log:
-            failure = build_workspace(case, ws, project, opts.engine, opts.model, log, opts.snapshots)
+            app_log = step["app_log"] if opts.app_logs and case.get("app_log") else None
+            failure = build_workspace(case, ws, project, opts.engine, opts.model, log, opts.snapshots, app_log)
+            prompt = f"{step['prompt']} {step['app_log_prompt']}" if app_log else step["prompt"]  # as the CI step does
             if opts.dry_run:
                 trial["got"] = "dry-run"
             else:
                 tmp = run_dir / "tmp"
                 tmp.mkdir()
-                env = {**os.environ, "ENGINE": opts.engine, "AGENT": "triage", "PROMPT": step["prompt"],
+                env = {**os.environ, "ENGINE": opts.engine, "AGENT": "triage", "PROMPT": prompt,
                        "MAX_TURNS": str(step["max_turns"]), "EXPECTED_OUTPUT": step["expected_output"],
                        "PLATFORM_DIR": ".agentic-qa", "MCP_SERVER": "browser", "MCP_TIMEOUT": "60000",
                        "FRAMEWORK": FRAMEWORK, "TEST_DIR": TEST_DIR, "APP_URL": "",
@@ -1038,7 +1075,8 @@ def report(meta, summary, trials):
              f"{meta['cases']['count']} cases {TIMES} {meta['repeats']} run(s) {DOT} engine `{meta['engine_version']}` "
              f"{DOT} triage.md `{meta['triage_md']['blob'][:7]}`{' (modified)' if meta['triage_md']['modified'] else ''} "
              f"{DOT} platform `{meta['platform_commit'][:7]}` {DOT} error-context.md "
-             f"{'on' if meta.get('snapshots', True) else 'off'} {DOT} {meta['date']}", ""]
+             f"{'on' if meta.get('snapshots', True) else 'off'} {DOT} app log "
+             f"{'on' if meta.get('app_logs', True) else 'off'} {DOT} {meta['date']}", ""]
     if meta["deleted_before_agents"]:
         lines += ["Answer key deleted from the checkout before the first agent started: "
                   + ", ".join(f"`{path}`" for path in meta["deleted_before_agents"]) + ".", ""]
@@ -1117,8 +1155,9 @@ def warm_up_mcp():
         say(f"run-eval: warning: could not pre-download @playwright/mcp@{version}: {out.strip()[:200]}", sys.stderr)
 
 
-def results_path(out_dir, date, engine, model, snapshots=True):
-    slug = (re.sub(r"[^A-Za-z0-9._-]+", "-", model).strip("-") or "default") + ("" if snapshots else "-no-snapshots")
+def results_path(out_dir, date, engine, model, snapshots=True, app_logs=True):
+    slug = ((re.sub(r"[^A-Za-z0-9._-]+", "-", model).strip("-") or "default") + ("" if snapshots else "-no-snapshots")
+            + ("" if app_logs else "-no-app-logs"))
     path, n = out_dir / f"{date}-{engine}-{slug}.json", 2
     while path.exists():
         path, n = out_dir / f"{date}-{engine}-{slug}-{n}.json", n + 1
@@ -1147,6 +1186,9 @@ def main():
     parser.add_argument("--snapshots", action=argparse.BooleanOptionalAction, default=True,
                         help="give each failure the error-context.md files Playwright saves, with the page snapshot "
                              "where the case has one, as the triage job gets them (default: on)")
+    parser.add_argument("--app-logs", action=argparse.BooleanOptionalAction, default=True,
+                        help="give a case that has one its app log, results/app-log.txt, and the prompt that names it, "
+                             "as the triage job gets them with app_start_command (default: on)")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--check", action="store_true", help="validate cases and prompt only; no agent, no API calls")
     mode.add_argument("--dry-run", action="store_true", help="build the workspaces, but don't run the agent")
@@ -1185,8 +1227,9 @@ def main():
             say(f"run-eval: warning: {warning}", sys.stderr)
         labels = Counter(case["expected"] for case in cases)
         if opts.check:
-            say(f"run-eval: {len(cases)} cases OK ({', '.join(f'{n} {label}' for label, n in labels.most_common())}); "
-                f"prompt and {step['max_turns']}-turn budget read from {WORKFLOW.name}.")
+            say(f"run-eval: {len(cases)} cases OK ({', '.join(f'{n} {label}' for label, n in labels.most_common())}"
+                f"; {sum(bool(case.get('app_log')) for case in cases)} with an app log); prompt, app log prompt and "
+                f"{step['max_turns']}-turn budget read from {WORKFLOW.name}.")
             say("run-eval: no file that goes into a workspace gives an answer away. With --hide-answers (the default "
                 "when CI is set) these are deleted before the first agent starts:\n"
                 + listing(answer_files(all_cases, opts.cases)))
@@ -1201,6 +1244,8 @@ def main():
             "agent_rules_blob": git_info("hash-object", "AGENT-RULES.md"),
             "cases": {"file": relative(opts.cases), "count": len(cases), "sha256": hashlib.sha256(raw).hexdigest()},
             "snapshots": opts.snapshots,
+            "app_logs": opts.app_logs,
+            "app_log_cases": sorted(case["id"] for case in cases if case.get("app_log")),
         }
         version = "" if opts.dry_run else engine_version(opts.engine)
         work_dir = (opts.work_dir or Path(tempfile.mkdtemp(prefix="triage-eval-"))).resolve()
@@ -1259,7 +1304,7 @@ def main():
         if opts.dry_run:
             say(f"run-eval: dry run OK: {len(trials)} workspaces built, each with exactly its failure in "
                 "results/failures.json" + (" and its error-context.md files" if opts.snapshots else "")
-                + "; the agent was not run.")
+                + (", and its app log where it has one" if opts.app_logs else "") + "; the agent was not run.")
             return 0
     except EvalError as exc:
         say(f"run-eval: {exc}", sys.stderr)
@@ -1281,7 +1326,7 @@ def main():
         "deleted_before_agents": hidden,
     }
     summary = score(trials, opts.repeats)
-    out = results_path(opts.out, meta["date"], opts.engine, meta["model"], opts.snapshots)
+    out = results_path(opts.out, meta["date"], opts.engine, meta["model"], opts.snapshots, opts.app_logs)
     write(out, json.dumps({"meta": meta, "summary": summary, "trials": trials}, indent=2, ensure_ascii=False) + "\n")
     text = report(meta, summary, trials)
     say("")
