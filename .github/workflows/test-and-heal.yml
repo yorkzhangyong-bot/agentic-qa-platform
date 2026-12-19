@@ -1006,10 +1006,11 @@ jobs:
           LOCATOR_CHECK_DIR: ${{ runner.temp }}/locator-check
         run: bash "$PLATFORM_DIR/scripts/locator-check.sh" targets
 
-      # The healer's own runs don't get APP_ENV, because agents never see the app's secrets. This run does, in this
-      # step only, so the healed suite also runs against the app as the test job ran it. It runs before anti-cheat, so
-      # anti-cheat also checks any file it writes. Its result goes to the job summary and the PR writer; it doesn't
-      # block the pull request.
+      # The healer's own runs don't get APP_ENV: agents never receive the app's secrets while they work. This run
+      # does, in this step only, so the healed suite also runs against the app as the test job ran it. It runs on the
+      # healer's runner, so code the healer wrote or left there can run with APP_ENV too (README, Security: the known
+      # gap). It runs before anti-cheat, so anti-cheat also checks any file it writes. Its result goes to the job
+      # summary and the PR writer; it doesn't block the pull request.
       # The verification run's app: the data reset, then the app with APP_ENV, as the test job ran it. No agent
       # runs again until it is stopped (tests/run-tests.sh checks the workflows for that).
       - name: Reset the app's data for the verification run

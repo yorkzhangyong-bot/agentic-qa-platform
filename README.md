@@ -59,9 +59,13 @@ inside the same safety layer:
 - **Locator check.** A script, not an agent, checks that each changed locator still points to an element with the
   same role and accessible name. For a test ID, CSS or XPath, "before" comes from the record of the last green run.
   A mismatch makes the pull request a draft. Playwright only so far; see [Locator check](#locator-check).
-- **Secret isolation.** The app's own secrets (`APP_ENV`) reach only the test runs, never an agent step, and each
-  agent step gets only its engine's API key. Agents can't push, run only an allowlisted shell (Playwright's healer
-  has none) and are denied `/proc`, where other processes' environments can be read; see [Security](#security).
+- **Secret isolation.** Agents never receive the app's own secrets (`APP_ENV`) while they work. `APP_ENV` reaches
+  only the workflow's test runs and the app's data reset. In a job with agents, the test run comes after the
+  healer or generator has finished, and a workspace check before it stops the job if an agent changed a file
+  outside the test directory, `results/` and `PR_BODY.md`. Each agent step gets only its engine's API key. Agents
+  can't push, run only an allowlisted shell (Playwright's healer has none) and are denied `/proc`, where other
+  processes' environments can be read. That test run still shares the agents' runner, so code an agent left there
+  could run with the secrets before anyone reviews it; see [Security](#security).
 
 `results/provenance.json` records which healer ran, and on which engine and model.
 
@@ -390,7 +394,7 @@ OpenCode's known gaps:
 | `heal_label` | no | `auto-heal` | Label of this caller's heal pull requests, and the start of their branch names (`<heal_label>/<run_id>`). The `heal` job reuses an open pull request only when it has this label and the same base branch. Create a label other than `auto-heal` in the repository before the first heal run: the `heal` job checks it early, right after the platform's checkout, before anything is installed and before any agent runs, and without it fails and opens no pull request; it creates no label. Give each test-and-heal caller of a repository its own label, so that their heal pull requests never mix; see [Two suites in one repository](#two-suites-in-one-repository). 1 to 50 lowercase letters, digits and hyphens, not starting with a hyphen; anything else fails in the `test` job, before the tests run. It must not be the name of a branch of the repository: git can't create `<heal_label>/<run_id>` beside it. Empty means `auto-heal`. |
 | `defect_max_turns` | no | `20` | Turn budget for the defect-reporter agent. Exact on claude; emulated on opencode. |
 | `locator_renames` | no | `""` | Accessible-name changes the [locator check](#locator-check) accepts after healing, one `old -> new` per line (e.g. `Sign in -> Log in`). Each use is logged and marked in the PR. |
-| `scratch_paths` | no | `""` | Folders the app or the tests write into while the agents work (e.g. `uploads/`), comma- or newline-separated, besides the built-in ones. The [workspace check](#nothing-the-agents-leave-runs-with-app_env) skips their untracked files and deletes them before the steps with `APP_ENV`. |
+| `scratch_paths` | no | `""` | Folders the app or the tests write into while the agents work (e.g. `uploads/`), comma- or newline-separated, besides the built-in ones. The [workspace check](#the-workspace-check-before-app_env) skips their untracked files and deletes them before the steps with `APP_ENV`. |
 | `report_defects` | no | `true` | Open a GitHub issue for each `REAL_BUG` failure, or comment on the open issue for it (see [Defect reporting](#defect-reporting)). |
 | `defect_labels` | no | `bug,agentic-qa` | Comma-separated labels for new defect issues. Missing labels are created; `agentic-qa` is always added, because open issues are found again by it. |
 | `defect_assignees` | no | `""` | Comma-separated GitHub logins to assign new defect issues to. If GitHub rejects them, the issue is opened unassigned and the summary says so. |
@@ -410,7 +414,7 @@ OpenCode's known gaps:
 | `OPENAI_API_KEY` | one of these three with `engine: opencode` | Provider key for OpenCode. |
 | `JIRA_TOKEN` | no | Accepted so both workflows share the same secrets. Healing does not use it. |
 | `PLATFORM_TOKEN` | no | Read token for this repository. Only needed if it is private. |
-| `APP_ENV` | no | The app's own variables for the test runs, one `KEY=value` per line; never given to an agent. See [App secrets](#app-secrets-app_env). |
+| `APP_ENV` | no | The app's own variables for the test runs, one `KEY=value` per line; agents never receive them while they work. See [App secrets](#app-secrets-app_env). |
 
 The secrets are optional in the workflow schema because which ones you need depends on `engine`. The first step of
 the `triage` job checks them and fails early, and it warns if `opencode_model`'s provider has no key. Each agent step
@@ -454,7 +458,7 @@ How it runs:
   - For Playwright it restores the failures' `error-context.md` files at the same paths, and nothing else from the
     test run. A test run empties `test-results/`, so they stay until the healer's first run.
   - The job fails if the healer doesn't write its report.
-  - Right after the healer, the [workspace check](#nothing-the-agents-leave-runs-with-app_env) stops the job if
+  - Right after the healer, the [workspace check](#the-workspace-check-before-app_env) stops the job if
     any file outside the test directory, `results/` and `PR_BODY.md` changed while it ran, git-ignored ones
     included.
   - If the healer changed files, a verification run executes the suite once more, with `APP_ENV`, before
@@ -570,7 +574,7 @@ Permissions: `contents: write` and `pull-requests: write`, plus `issues: read` s
 
 How it runs:
 - The job fails if the planner doesn't write `results/plan.md`, or if no test files change.
-- Right after the generator, the [workspace check](#nothing-the-agents-leave-runs-with-app_env) stops the job if
+- Right after the generator, the [workspace check](#the-workspace-check-before-app_env) stops the job if
   any file outside the test directory, `results/` and `PR_BODY.md` changed while the agents ran, git-ignored ones
   included. `scratch_paths` works as in `test-and-heal.yml`.
 - The [job summary](#job-summary) shows the results of the test run after generation, and which planner and
@@ -608,11 +612,11 @@ PR stay the same, and the agents run on the same engine and model.
   at the end of their prompt instead.
 - **The same security limits.** The engine permissions (no shell, `/proc` and the folders outside the workspace
   denied, as `tests/engine-permissions/` checks for them), the sparse platform checkout without `evals/`, and the
-  two app phases, so they never see `APP_ENV`. Their MCP tools write from the test server's process, where the
-  engine's edit rules don't reach: `generator_write_test` only inside the Playwright config's `testDir`, but
-  `planner_save_plan` anywhere in the repository. So `scripts/playwright-agent-files.sh` records what git status
-  shows before the planner, and after the generator fails the job if anything outside `test_dir` changed. Set
-  `test_dir` to the Playwright config's `testDir`.
+  two app phases, so they don't receive `APP_ENV` while they work. Their MCP tools write from the test server's
+  process, where the engine's edit rules don't reach: `generator_write_test` only inside the Playwright config's
+  `testDir`, but `planner_save_plan` anywhere in the repository. So `scripts/playwright-agent-files.sh` records what
+  git status shows before the planner, and after the generator fails the job if anything outside `test_dir`
+  changed. Set `test_dir` to the Playwright config's `testDir`.
 - **Their task.** The same inputs as the platform's: the planner gets `spec.md`, the app URL and the test
   directory, and saves its plan with `planner_save_plan` as `results/plan.md`, which the job requires as for the
   platform's planner. The generator gets the plan, the app URL and the test directory, and writes each test with
@@ -693,7 +697,7 @@ secret `APP_ENV`, one `KEY=value` per line:
 **Store them as repository secrets** (organization secrets work too). Secrets stored under a GitHub Environment
 aren't visible to reusable workflows, so they would arrive empty.
 
-**Only test runs get the values; agent steps never do.**
+**Only test runs get the values; agents never receive them while they work.**
 - `test-and-heal.yml`: the `test` job, which runs no agent, loads them for its test run. The `heal` job loads them
   only into its verification run after the healer. With `app_start_command`, the app those runs use is started
   with them too, and the app the agents use without them.
@@ -704,6 +708,8 @@ aren't visible to reusable workflows, so they would arrive empty.
   Nothing is written to `$GITHUB_ENV` or to disk.
 - `tests/run-tests.sh` checks the workflows for this: no job-wide `APP_ENV`, no agent step with it, and no agent
   step while an app started with it is up.
+- The test run in `heal` and `generate` still uses the runner the agents ran on, so code an agent wrote or left
+  there can run with the values before a human review; see [Security](#security).
 
 **Format:**
 - Blank lines and lines starting with `#` are skipped.
@@ -1160,7 +1166,7 @@ pointed to comes from the last run in which the tests passed:
 Until a green run has saved a record, and for a commit older than 50 commits or 30 days, the check works as without
 one: such a locator stays ❓.
 
-### Nothing the agents leave runs with `APP_ENV`
+### The workspace check before `APP_ENV`
 
 The `heal` and `generate` jobs run agents and then steps with the app's secrets: the data reset, the app start and
 the test run. The agents may write more than their tools' rules suggest: the browser server's `filename` options
@@ -1198,7 +1204,8 @@ tool isn't limited by path. So `scripts/check-workspace.sh` compares the workspa
   - The tests the agents write in the test directory run with `APP_ENV` by design.
 
   Only a step with `APP_ENV` in another job, on a fresh runner, would keep it from agent-written code: one that
-  gets nothing but the test directory's changes, and only after a human review.
+  gets nothing but the test directory's changes, and only after a human review. That is on the
+  [backlog](BACKLOG.md).
 
 ### Residual risks
 
@@ -1265,12 +1272,16 @@ These are **not** detected by the scripts and must be checked by the reviewer (t
   - **Claude Code** refuses `cat` outside the repository in `dontAsk` mode, and the agent carries on. Its Read,
     Grep and Glob tools aren't limited by path, apart from `/proc` (next point), because `run-agent.sh` allows
     them by name, so there the rule alone keeps an agent out of other folders.
-- **A running process's environment is kept away from the agents.** Any process can read `/proc/<pid>/environ`
-  of another process of the same user, so an app started with `APP_ENV` would show its secrets to an agent. With
-  `app_start_command` the workflows therefore start the app twice: without `APP_ENV` for the agents, and with it
-  only for the test runs, which no agent step overlaps (`tests/run-tests.sh` checks the workflows for that); see
-  [Starting the app in the workflow](#starting-the-app-in-the-workflow-app_start_command). As a second layer,
-  both engines deny `/proc` on every route:
+- **Agents never receive the app's secrets (`APP_ENV`) while they work.** No agent step gets them: only the
+  workflow's test runs and the app's data reset do, masked in the logs (see [App secrets](#app-secrets-app_env)).
+  In the `heal` and `generate` jobs, the test run comes after the healer or generator has finished. The agents do
+  read the test results, so the app must not write the values into them.
+- **A running process's environment is kept away from the agents while they work.** Any process can read
+  `/proc/<pid>/environ` of another process of the same user, so an app started with `APP_ENV` would show its
+  secrets to an agent. With `app_start_command` the workflows therefore start the app twice: without `APP_ENV` for
+  the agents, and with it only for the test runs, which no agent step overlaps (`tests/run-tests.sh` checks the
+  workflows for that); see [Starting the app in the workflow](#starting-the-app-in-the-workflow-app_start_command).
+  As a second layer, both engines deny `/proc` on every route:
   - **Claude Code:** `Read(//proc/**)`, which covers the Read, Grep and Glob tools and the file commands Claude
     Code recognises in Bash (`cat`, `head`, `tail`, `sed`, `tee`), plus the Bash rules `*/proc/*` and `* /proc`
     for any command that names `/proc` (`ls /proc`, `less`, `grep`).
@@ -1281,10 +1292,18 @@ These are **not** detected by the scripts and must be checked by the reviewer (t
     `/proc/self/environ`, `cat`, `head`, `tail`, `grep` and `less` on it, `ls /proc`, and a shell glob
     (`/pr*/self/environ`) that names `/proc` without writing it. The rules are a backstop: the two app phases
     are the protection.
-- **Nothing the agents leave outside the test directory runs with `APP_ENV`.** Before the first step with
-  `APP_ENV` after the agents, `scripts/check-workspace.sh` stops the job if any file outside the test directory,
+- **The workspace is checked before the steps with `APP_ENV`.** Before the first step with `APP_ENV` after the
+  agents, `scripts/check-workspace.sh` stops the job if any file in the workspace outside the test directory,
   `results/` and `PR_BODY.md` changed while they ran, git-ignored ones such as `node_modules/.bin` included; see
-  [Nothing the agents leave runs with `APP_ENV`](#nothing-the-agents-leave-runs-with-app_env), and its limits.
+  [The workspace check before `APP_ENV`](#the-workspace-check-before-app_env). It sees only the workspace.
+- **Known gap: the test run with `APP_ENV` shares the agents' runner.** In the `heal` and `generate` jobs it runs
+  on the same runner as the agents, before a human review. So code an agent wrote or left behind could run
+  alongside the secrets: a test it generated or changed (the tests run with `APP_ENV` by design), a tool it changed
+  outside the workspace (Node.js in the tool cache, the Playwright browsers, `~/.npmrc`), a process it left
+  running, or a variable it set for later steps through the runner's `GITHUB_ENV` file. The workspace check sees
+  none of these. The fix is on the [backlog](BACKLOG.md): run the steps with `APP_ENV` in a separate job, on a
+  fresh runner that gets only the reviewed test changes. Until then, treat `APP_ENV` like the model keys: use
+  dedicated, low-value test secrets.
 - **The browser server's tools that reach past the page are denied.** The agents may use the `browser` server's
   tools (`mcp__browser__*`), but not these three of `@playwright/mcp`:
   - `browser_run_code_unsafe` runs JavaScript in the server's Node.js process, which has the agent step's
@@ -1316,9 +1335,6 @@ These are **not** detected by the scripts and must be checked by the reviewer (t
   the model gets Playwright's prompt without `AGENT-RULES.md` or the platform's planner or generator prompt.
 - **Checkouts use `persist-credentials: false`**, so agents can't push with the workflow token. Only
   `create-pull-request` pushes, after the guardrails pass.
-- **App secrets (`APP_ENV`) never reach an agent step.** Only test runs get them, masked in the logs; see
-  [App secrets](#app-secrets-app_env). With `app_start_command`, the app the agents use is started without them,
-  and the app started with them is stopped before the next agent step.
 - **Third-party actions are pinned to a commit SHA.** `peter-evans/create-pull-request` is pinned to `5f6978f…`
   (`# v8.1.1`). GitHub's own `actions/*` use major tags.
 
