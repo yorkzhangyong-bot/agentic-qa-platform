@@ -1546,7 +1546,7 @@ else
 fi
 
 echo
-echo "check-workspace.sh (nothing the agents leave outside the test directory runs with APP_ENV)"
+echo "check-workspace.sh (the workspace check before APP_ENV, which covers only the workspace)"
 # Every job of both workflows that runs agents and then steps with APP_ENV is replayed in a scratch workspace: its
 # record and check steps run as the workflow has them (their run blocks and env), a stub stands in for each agent step
 # and changes files, and the replay stops at the first step that fails, as GitHub Actions does. A step with APP_ENV

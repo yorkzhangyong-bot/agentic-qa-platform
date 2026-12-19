@@ -1,10 +1,13 @@
 #!/usr/bin/env bash
-# check-workspace.sh — nothing the agents leave in the workspace may run with APP_ENV. A job that runs agents and then
-# steps with the app's secrets (test-and-heal.yml's heal job, generate-tests.yml's generate job) records the
-# workspace before its first agent step and checks it before the first step with APP_ENV. The agents may write more
-# than their tools' rules suggest: the browser MCP server's `filename` options write anywhere inside the workspace,
-# git-ignored places such as node_modules/.bin included, and a later test run, app start or platform script would run
-# what they put there.
+# check-workspace.sh — the workspace check before APP_ENV. A job that runs agents and then steps with the app's
+# secrets (test-and-heal.yml's heal job, generate-tests.yml's generate job) records the workspace before its first
+# agent step and checks it before the first step with APP_ENV, which stops the job if the agents changed a file in the
+# workspace outside the test directory, results/ and PR_BODY.md. The agents may write more than their tools' rules
+# suggest: the browser MCP server's `filename` options write anywhere inside the workspace, git-ignored places such as
+# node_modules/.bin included, and a later test run, app start or platform script would run what they put there.
+# The check covers only the workspace. Code an agent ran can still change files outside it, set variables for later
+# steps through GITHUB_ENV or leave a process running, and the tests the agents write run with APP_ENV by design
+# (README, Security: the known gap).
 #
 # Usage:  check-workspace.sh record   before the first agent step. Writes the SHA-256 of every file in the workspace
 #                                     (git-ignored ones too: node_modules/, .agentic-qa/, .env, ...) to
