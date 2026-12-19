@@ -1,0 +1,50 @@
+# app-log.sh redaction fixture: tests/run-tests.sh runs this through scripts/app-log.sh with redaction.env as
+# APP_ENV and compares every line with redaction.expected. Lines starting with # are left out of both.
+connecting with password fixture-db-pass-7c2e to db
+GET /pay?key=fixture%20stripe%2Fkey%2B9%3D&page=2 HTTP/1.1
+GET /pay?key=fixture+stripe%2Fkey%2B9%3D HTTP/1.1
+{"stripe": "fixture stripe\/key+9="}
+b64 Zml4dHVyZSBzdHJpcGUva2V5Kzk9 and Zml4dHVyZS1vYXV0aC0yYjhk
+client secret fixture-oauth-2b8d trimmed
+short value abc stays
+postgres://app:pg-pass-1e4f@db:5432/shop
+redis://:redis-pass-77aa@cache:6379/0
+Authorization: Bearer abc.def.fixture123
+> authorization: Basic dXNlcjpmaXh0dXJlLXBhc3M=
+{"Authorization": "Bearer fixture-bearer-55", "Host": "shop.test"}
+{'cookie': 'sid=fixture-cookie-1; theme=dark', 'accept': '*/*'}
+Set-Cookie: session=fixture-session-9; Path=/; HttpOnly
+headers map[Authorization:[Bearer fixture-go-77] Accept:[*/*]]
+x-api-key=fixture-xkey-31&page=1
+X-Api-Key: fixture-xkey-32
+calling with Bearer fixture-token-42 now
+Basic authentication required
+token eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.fixturesignature0123
+gh ghp_0123456789abcdefghijklmnopqrstuvwxyz and gl glpat-fixture0123456789abcd
+slack xoxb-1234567890-fixture-slack and aws AKIAIOSFODNN7FIXTURE
+google AIzaSyFixture0123456789abcdefghijklmnop
+stripe sk_live_fixture0123456789 sk_test_fixture0123456789 whsec_fixture0123456789
+keys sk-ant-fixture-0123456789abcdef sk-or-v1-fixture-0123456789abcdef npm_0123456789abcdefghijklmnopqrstuvwxyz
+hf hf_fixture0123456789abcdefghijklmnop sendgrid SG.fixture0123456789ab.fixture0123456789cd
+login password=hunter2 user=ada
+{"password": "fixture-json-pass", "email": "ada@example.com"}
+{'api_key': 'fixture-dict-key'}
+PASSWORD: Fixture-Pass-4
+csrf_token=fixtureCsrf0123 next=/home
+session_id=8f14e45fceea167a5a36dedd4bea2543
+secret_key = "fixture quoted secret"
+max_tokens=1000 completion_tokens=42 token_count: 7
+token: expired at 10:00
+api_key=OPENAI_API_KEY is not set
+missing secret: STRIPE_SECRET_KEY; payments are disabled
+password_set=true secret=null
+Password reset email sent to ada@example.com
+INFO:     127.0.0.1:51234 - "POST /api/orders HTTP/1.1" 500 Internal Server Error
+ValueError: quantity must be positive (got -1)
+  File "/srv/app/orders.py", line 12, in place
+key=-----BEGIN PRIVATE KEY-----\nMIIEfixture\n-----END PRIVATE KEY----- rest
+-----BEGIN RSA PRIVATE KEY-----
+MIIEowIBAAKCAQEAfixturefixturefixture
+fixturefixturefixturefixture==
+-----END RSA PRIVATE KEY-----
+after the key
