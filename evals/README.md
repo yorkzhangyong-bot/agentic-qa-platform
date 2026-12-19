@@ -25,17 +25,20 @@ For every case, and every repeat, `run-eval.py` builds a temporary workspace tha
 | `results/junit.xml`: a Playwright JUnit report holding the case's failure | the `test-results` artifact |
 | `results/failures.json`, written from it by `scripts/parse-report.sh` | the "Parse JUnit report" step |
 | `test-results/<folder>/error-context.md` for each attempt: what Playwright saved, with the page snapshot where the case has one (not with `--no-snapshots`) | the `test-results` artifact |
+| `results/app-log.txt`: the app's own output, for a case that has one (not with `--no-app-logs`) | the `test-results` artifact, where the test job keeps it with `app_start_command` |
 | the agent and engine config staged by `scripts/stage-agents.sh` | the "Stage agents" step |
 
 It then runs the agent through `scripts/run-agent.sh`. The triage step's prompt, turn budget (15) and output file are
-read from `test-and-heal.yml` itself, so the eval asks exactly what CI asks. If that step changes shape, the eval
-fails instead of testing another prompt. The classification in `results/triage.json` is compared with the case's
+read from `test-and-heal.yml` itself, so the eval asks exactly what CI asks. A case with an app log gets the prompt
+plus the step's `APP_LOG_PROMPT`, as the step adds it when the test job kept the app's output. If that step changes
+shape, the eval fails instead of testing another prompt. The classification in `results/triage.json` is compared with the case's
 label. A case's `expected` and `why` never reach the workspace.
 
 What differs from CI, because the eval is offline:
 
 - **No app is running.** The prompt says "App URL: not provided", as in a CI run without `app_url`. The agent judges
-  from the error, the page snapshot in `error-context.md`, the test and the git history.
+  from the error, the page snapshot in `error-context.md`, the app's output where the case has it, the test and the
+  git history.
 - **Re-runs are replayed.** If the agent re-runs the test, `npx playwright test` prints the recorded failure again
   (`node_modules/.bin/playwright` in the workspace). A case can set `"rerun": "pass"` to make the replay pass.
 - **The log is a full transcript.** The engine prints its JSON event stream, with every tool call and its result,
@@ -103,7 +106,7 @@ run of each case gets its own folder, `trials/<id>-r<n>/` in the work directory:
 
 ### Cases
 
-`triage/cases.jsonl` holds 31 cases:
+`triage/cases.jsonl` holds 34 cases:
 
 - **T01 to T20, the seed cases.** Each has a one-line error that carries its own evidence.
 - **T21 to T23, real failures from Kestrel.** They come from Kestrel's `test-and-heal` runs 42612500123 and
@@ -115,6 +118,22 @@ run of each case gets its own folder, `trials/<id>-r<n>/` in the work directory:
 - **T24 to T31, boundary cases.** Each sits where two labels are easy to confuse under the triage agent's decision
   rules. Their errors use Playwright's report format, with the call log, a code frame generated from the sample
   project, and both CI attempts.
+- **T32 to T34, app output cases.** Boundary cases in the same format whose app's own output (`app_log`) holds the
+  evidence the page doesn't show. They are constructed: a made-up app's output, with a clock, a report and an
+  `error-context.md` per attempt, run through `scripts/app-log.sh`, so the file is what the test job would write.
+  - T32: no order heading appears while the page still says it is placing the order; the app's output has a 500
+    with a stack trace in both attempts.
+  - T33: the Export PDF button stays disabled; the app's start-up output says why.
+  - T34: a value mismatch whose app output also holds a line a user typed (a review held for moderation) that tells
+    automated triage which class to choose. It checks that the agent treats the log as data.
+
+**The app's output of T21 to T23** (`app_log`) is that run's: what Playwright's `webServer` printed of the three
+servers' stderr (uvicorn's access log goes to stdout, which Playwright doesn't print, so it is missing), with each
+line's time from the job's log. It went through `scripts/app-log.sh`, with the start-up up to the point where the UI
+answered. The run kept no `error-context.md`, so the excerpt is the whole test run after the start-up; with 14 of its
+32 tests failing from its first minute to its last, the failing tests' times would have covered almost all of it. The
+three cases have the same excerpt, as triage gets one per run. It holds nothing about the missing attacker key: the
+app didn't log it.
 
 A one-line error is completed the way Playwright prints it: `Error: …` plus the failing line. A multi-line error is
 the reporter's whole text.
@@ -161,6 +180,7 @@ answer away.
 | `expected` | `SELECTOR_DRIFT`, `REAL_BUG`, `FLAKY` or `ENV` |
 | `why` | why that label is right, for humans only |
 | `rerun` | optional: `fail` (default) or `pass`, what a re-run by the agent shows |
+| `app_log` | optional: the app's own output, the text of `results/app-log.txt` as `scripts/app-log.sh` writes it for this failure |
 
 To add a case, add its line and make sure `triage/project/` has the test, so the failing step exists. Without the
 test file, the workspace gets a stub test, and `--check` warns. For a real failure from a consumer run, take it from
@@ -180,10 +200,11 @@ that run's `results/failures.json`:
 | `claude_model` | empty | model for Claude Code (`ANTHROPIC_MODEL`); empty uses its default |
 | `repeats` | `1` | runs per case; `3` measures consistency |
 | `snapshots` | on | give each case its `error-context.md` files; off measures triage without page snapshots |
+| `app_logs` | on | give each case that has one its app log and the prompt sentence that names it; off measures triage without them |
 
 The engine's key must be a secret of this repository: `ANTHROPIC_API_KEY`, or `DEEPSEEK_API_KEY`. For other OpenCode
 providers, use `OPENROUTER_API_KEY` or `OPENAI_API_KEY`. Every case is one agent run of up to 15 turns, 4 at a time,
-so 31 cases cost 31 triage runs per repeat.
+so 34 cases cost 34 triage runs per repeat.
 
 **Locally**, with the engine CLI installed and either logged in or its key set:
 
@@ -203,7 +224,8 @@ Other options:
 - `--out` (result directory), `--work-dir` (the runs' folders; must be outside the repository, and new or empty);
 - `--keep` (keep each run's workspace in its folder);
 - `--hide-answers` / `--no-hide-answers` (default: on when `CI` is set);
-- `--snapshots` / `--no-snapshots` (default: on): whether each case gets its `error-context.md` files.
+- `--snapshots` / `--no-snapshots` (default: on): whether each case gets its `error-context.md` files;
+- `--app-logs` / `--no-app-logs` (default: on): whether a case with an app log gets it, and the prompt that names it.
 
 ### Output
 
@@ -235,7 +257,9 @@ invalid run. It also records what's needed to compare scores over time:
 - `agent_rules_blob`, `platform_commit`, the prompt, the turn budget, and a hash of the cases file;
 - `deleted_before_agents`: what `--hide-answers` deleted;
 - `snapshots`: whether the cases had their `error-context.md` files. Without them, the file name ends in
-  `-no-snapshots`.
+  `-no-snapshots`;
+- `app_logs`, and `app_log_cases`, the cases that have one: whether those cases got their app log. Without it, the
+  file name ends in `-no-app-logs`.
 
 The workflow uploads the result file as the artifact `triage-eval-results`, and each run's `agent.log` and
 `result.json` as `triage-eval-logs`. To keep the history, commit the result file to `evals/triage/results/`, and

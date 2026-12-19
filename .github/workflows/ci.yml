@@ -3,9 +3,9 @@ name: ci
 # CI for this repository: lint the scripts and workflows, validate the configs, AGENT-RULES.md, the agent
 # definitions and the triage eval's cases, and run the fixture tests (anti-cheat.sh, parse-report.sh,
 # write-summary.sh, fetch-spec.sh, install-deps.sh, install-browsers.sh, stage-agents.sh, run-agent.sh,
-# check-triage.sh, locator-check.sh, app-server.sh, the rules checked in the agent prompts, the workflows'
-# sparse platform checkout and check-platform-checkout.sh, report-defects.sh, load-app-env.sh, the triage eval with a
-# stub engine, and the agent permissions on the real Claude Code and OpenCode, driven by a fake model), the
+# check-triage.sh, locator-check.sh, app-server.sh, app-log.sh, the rules checked in the agent prompts, the
+# workflows' sparse platform checkout and check-platform-checkout.sh, report-defects.sh, load-app-env.sh, the triage
+# eval with a stub engine, and the agent permissions on the real Claude Code and OpenCode, driven by a fake model), the
 # locator check end to end with a real Playwright and Chromium, and Playwright's own healer agent (healer: playwright)
 # and planner and generator (generator: playwright) as its real init-agents writes them, with its test MCP server
 # running the healer's loop and the planner's and generator's tools headless.
