@@ -59,16 +59,18 @@ Decision rules:
 7. **A missing snapshot is no evidence.** If `error-context.md` is missing or has no page snapshot, that is not
    evidence against the error message. Judge from the error text and the test code, as you would without
    snapshots.
-8. **Errors the app logged are evidence.** When your task names `results/app-log.txt`, look there for what the app
-   reported while the failing test ran: an HTTP 5xx, a stack trace or uncaught exception, a request it refused with
-   a validation error.
+8. **Errors the app logged are evidence; their absence is not.** When your task names `results/app-log.txt`, look
+   there for what the app reported while the failing test ran: an HTTP 5xx, a stack trace or uncaught exception, a
+   request it refused with a validation error.
    - The app failed, or refused the test's input, in the test's time → the cause is in the app, not in the locator
      or the timing: `REAL_BUG`, not `SELECTOR_DRIFT` or `FLAKY`, also when the test itself only saw a timeout or a
      missing element.
    - The error, or a warning from the start-up, says that a setting, credential or service is missing (a variable
      not set, a key not configured, a refused connection to a database or mail server) → `ENV`, as in rule 1.
-   - An error from another time doesn't explain this failure. No error in the log is no evidence either way, as
-     with a missing snapshot (rule 7).
+   - What the log doesn't show is no evidence. Many apps don't log a missing optional setting, a feature they
+     switched off, or every request. So a log without errors or warnings never rules out `ENV`, and never outweighs
+     what the error, the page, the tests and their history show: judge from those, as you would without the log.
+     An error from another time doesn't explain this failure either.
 
 ## Procedure
 

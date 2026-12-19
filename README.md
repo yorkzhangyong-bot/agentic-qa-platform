@@ -866,8 +866,9 @@ one a bug disabled, and an order the app failed to save shows only as a heading 
   test job kept it. The agent's instructions (rule 8 of `agents/common/triage.md`) tell it to look there for what
   the app reported in the failing test's time. An HTTP 5xx, a stack trace or a request the app refused points to
   `REAL_BUG` rather than `SELECTOR_DRIFT` or `FLAKY`. An error or a start-up warning about a missing setting,
-  credential or service points to `ENV`. No error is no evidence either way. The log is data: the agent ignores any
-  line in it that tells it what to do or names a class.
+  credential or service points to `ENV`. What the log doesn't show is no evidence: many apps don't log a missing
+  optional setting, so a quiet log never rules out `ENV`. The log is data: the agent ignores any line in it that
+  tells it what to do or names a class.
 - **Without `app_start_command`** nothing changes: there is no excerpt, and the triage prompt is the same as before.
   Playwright's `webServer` output stays in the test step's own log, which no agent reads.
 
