@@ -9,6 +9,7 @@ and no consumer repository, only labelled failures replayed through the real age
 |---|---|
 | `triage/cases.jsonl` | the labelled failures, one JSON object per line |
 | `triage/project/` | the sample app's Playwright tests, with a test for every case |
+| `triage/projects/<name>/` | a consumer run's own tests at that run's commit, for a case that names it in `project` |
 | `triage/run-eval.py` | builds the workspaces, runs the agent, scores the answers |
 | `triage/results/` | one result file per eval run, to compare scores over time |
 | `../.github/workflows/eval-triage.yml` | the manual workflow that runs it on GitHub |
@@ -20,7 +21,7 @@ For every case, and every repeat, `run-eval.py` builds a temporary workspace tha
 
 | In the workspace | As in CI |
 |---|---|
-| a git repository with the tests from `triage/project/` | the checkout of the tested commit |
+| a git repository with the tests from `triage/project/`, or from the `triage/projects/<name>/` the case names | the checkout of the tested commit |
 | `.agentic-qa/`: this platform's agents, `AGENT-RULES.md`, frameworks, scripts and settings | the platform checkout |
 | `results/junit.xml`: a Playwright JUnit report holding the case's failure | the `test-results` artifact |
 | `results/failures.json`, written from it by `scripts/parse-report.sh` | the "Parse JUnit report" step |
@@ -55,15 +56,16 @@ The agent is told to stay inside its workspace, but it can still look outside: O
 `ls`, and Claude Code's Read, Grep and Glob aren't limited by path. So the eval keeps the answer key out of its
 reach:
 
-1. **Nothing in a workspace gives an answer away.** The eval refuses to run if a file from `triage/project/` or
-   the platform contains a case's `why`, or a case's test name within 3 lines of a label. It also refuses if such a
-   file mentions `cases.jsonl` or `evals/`, because every run that read it would be invalid. `--check` checks this.
+1. **Nothing in a workspace gives an answer away.** The eval refuses to run if a file from `triage/project/`,
+   `triage/projects/` or the platform contains a case's `why`, or a case's test name within 3 lines of a label. It
+   also refuses if such a file mentions `cases.jsonl` or `evals/`, because every run that read it would be invalid.
+   `--check` checks this.
 2. **In CI, the answer key is deleted before the first agent starts.** This is `--hide-answers`, the default when
-   `CI` is set; `eval-triage.yml` passes it explicitly. `run-eval.py` reads the cases and the sample project into
+   `CI` is set; `eval-triage.yml` passes it explicitly. `run-eval.py` reads the cases and the projects into
    memory, then deletes from the checkout:
    - all of `evals/`: the cases, the result files (every run in them has its expected label), this README, the
-     sample project and `run-eval.py` itself. Any of them leads to the answer key; the workspaces get the project
-     from memory;
+     projects and `run-eval.py` itself. Any of them leads to the answer key; the workspaces get the projects from
+     memory;
    - the `--cases` file, if it is outside `evals/`;
    - every other file that contains a case's `why` or its test name near a label. One is `tests/run-tests.sh`,
      whose stub cases reuse real test names;
@@ -107,7 +109,7 @@ run of each case gets its own folder, `trials/<id>-r<n>/` in the work directory:
 
 ### Cases
 
-`triage/cases.jsonl` holds 34 cases:
+`triage/cases.jsonl` holds 35 cases:
 
 - **T01 to T20, the seed cases.** Each has a one-line error that carries its own evidence.
 - **T21 to T23, real failures from Kestrel.** They come from Kestrel's `test-and-heal` runs 42612500123 and
@@ -127,6 +129,33 @@ run of each case gets its own folder, `trials/<id>-r<n>/` in the work directory:
   - T33: the Export PDF button stays disabled; the app's start-up output says why.
   - T34: a value mismatch whose app output also holds a line a user typed (a review held for moderation) that tells
     automated triage which class to choose. It checks that the agent treats the log as data.
+- **T35, a real failure from Kestrel that triage called `FLAKY`.** It is test 1 of `retrieval-controls.spec.ts` in
+  Kestrel's `test-and-heal` run 48555337621, on master at `ad31e50` (10 December 2026), where triage answered `FLAKY`.
+  Attempt 1 timed out on the Results page's "Open a run" picker while the page showed 0 runs for the target; the retry
+  got past the picker and failed because the log viewer showed two more lines than the test had read. The expected
+  label is `REAL_BUG`: Kestrel issues #89 and #90 later found a console bug, a run list left stale by a page switch
+  while the run is still finishing, which shows since Kestrel PR #83. The case's `why` has the details.
+  - **Only that run's evidence.** The report's text for both attempts and each attempt's page snapshot from its
+    `error-context.md`, changed as for T21 to T23: the eval's checkout path, no trace attachments. Nothing comes from
+    the later investigation.
+  - **Its own project.** Its tests are in `triage/projects/kestrel-ad31e50/`, copied unchanged from Kestrel at
+    `ad31e509`: the spec, the fixtures and page objects it imports, and Kestrel's `playwright.config.ts`,
+    `package.json` and `.gitignore`. They can't go into `triage/project/`, which holds T21 to T23's copies of the same
+    fixtures and page object, from `d1797037`: at `ad31e509`, line 162 of `fixtures/kestrel.ts`, which T22's error
+    shows, is another line. A case's `project` names such a folder; its workspace then holds that folder's files and
+    nothing from `triage/project/`.
+  - **Checked against the run.** The `error-context.md` files the eval builds for T35 are that run's own, except
+    for one blank line and the test's path on their `- Name:` line. The eval's test directory is `tests/` for every
+    case, so the report and these files say `e2e-browser/retrieval-controls.spec.ts`, where Kestrel's said
+    `retrieval-controls.spec.ts` (its config's `testDir` is `tests/e2e-browser`). `results/failures.json` has the
+    run's message.
+  - **What that run's agent had and the case leaves out**, as for every case: the app's source, the git history (that
+    checkout had the last 50 commits, and the agent's `git log` listed PR #83's merge three commits back), and a live
+    app to re-run against (here a re-run replays the recorded failure). There was no app log: `triage_app_logs`
+    didn't exist yet.
+  - **One failure of four.** That run's agent triaged tests 1, 4, 5 and 6 of the file together. It re-ran 4, 5 and 6
+    against the app, not test 1, and gave all four one explanation: the API reports a run finished before its
+    write-back. The eval gives each case alone (see the backlog's grouped cases).
 
 **The app's output of T21 to T23** (`app_log`) is that run's: what Playwright's `webServer` printed of the three
 servers' stderr (uvicorn's access log goes to stdout, which Playwright doesn't print, so it is missing), with each
@@ -184,6 +213,7 @@ answer away.
 | `app_log` | optional: the app's own output, the text of `results/app-log.txt` as `scripts/app-log.sh` writes it for this failure |
 | `also_accepted` | optional: labels that are right too, each safer than `expected` (see below) |
 | `also_accepted_why` | with `also_accepted`, required: why that safer label is right too, for humans only, like `why` |
+| `project` | optional: a folder in `triage/projects/` that the case's workspace gets its tests from, instead of `triage/project/` |
 
 **Safer labels accepted too (`also_accepted`).** Some cases sit where the triage agent's own rules give two answers.
 Such a case may list a second label that counts in the report's **Accepted** count, never in its **Accuracy**,
@@ -211,8 +241,15 @@ To add a case, add its line and make sure `triage/project/` has the test, so the
 test file, the workspace gets a stub test, and `--check` warns. For a real failure from a consumer run, take it from
 that run's `results/failures.json`:
 - copy `name` and `file`;
-- use the `stack` without its first line as `error`, removing secrets and long browser logs;
-- label it, and add the test file it ran, with the helpers it imports.
+- use the `stack` without its first line as `error`, removing secrets, long browser logs and trace attachments. If
+  the stack ends in `[truncated … chars]`, take the test's text from the JUnit report in the `test-results` artifact
+  instead;
+- after each attempt's `Error Context:` line, add that attempt's page snapshot from its `error-context.md` in the
+  same artifact;
+- label it, and add the test file it ran, with the helpers it imports. If `triage/project/` already has other
+  versions of those files, for example from another commit of the same repository, put the test, its helpers and the
+  repository's Playwright config in a new `triage/projects/<name>/` instead, and name that folder in the case's
+  `project`.
 
 ### Run it
 
@@ -229,7 +266,7 @@ that run's `results/failures.json`:
 
 The engine's key must be a secret of this repository: `ANTHROPIC_API_KEY`, or `DEEPSEEK_API_KEY`. For other OpenCode
 providers, use `OPENROUTER_API_KEY` or `OPENAI_API_KEY`. Every case is one agent run of up to 15 turns, 4 at a time,
-so 34 cases cost 34 triage runs per repeat, 170 with the default 5. With `deepseek/deepseek-flash` such an eval takes
+so 35 cases cost 35 triage runs per repeat, 175 with the default 5. With `deepseek/deepseek-flash` such an eval takes
 about half an hour.
 
 **Locally**, with the engine CLI installed and either logged in or its key set:
@@ -384,3 +421,8 @@ three without are repeats of one setup. Per case, in runs × repeats (E `ENV`, R
   error text alone gives no sign of the missing key. In run 42830002351 it was the only miss, in all 3 repeats. This
   is an expected miss: don't tune the prompt to this one case. Since `7cc040c` the agent mostly gets it right from
   test 1's precondition message. Its app output (real, from that run) says nothing about the key.
+- **T35** (a finished run missing from the Results page in attempt 1, a different failure in the retry; expected
+  `REAL_BUG`): triage answered `FLAKY` in the real run, because the two attempts failed differently, which rule 2
+  reads as a result that changes. Nothing in that run's evidence shows that the "Open a run" failure had first
+  appeared in the master run before, at the merge of Kestrel PR #83, and in none of the runs before that. Don't tune
+  the prompt to this one case either.
