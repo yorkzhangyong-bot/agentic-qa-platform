@@ -56,6 +56,7 @@ import concurrent.futures
 import datetime
 import hashlib
 import json
+import math
 import os
 import re
 import shlex
@@ -1040,17 +1041,26 @@ def score(trials, repeats):
                          "total": sum(t["expected"] == label for t in valid)} for label in LABELS}
     confusion = {expected: {got: sum(t["expected"] == expected and t["got"] == got for t in valid) for got in columns}
                  for expected in LABELS}
+    for counts in per_label.values():
+        counts["range"] = spread(counts["correct"], counts["total"])
     by_case = {}
     for trial in valid:
         by_case.setdefault(trial["case"], []).append(trial)
     agreement = {case: Counter(t["got"] for t in runs).most_common(1)[0][1] / len(runs) for case, runs in by_case.items()}
+    per_case = {case: {"expected": runs[0]["expected"], "runs": len(runs),
+                       "correct": sum(t["got"] == t["expected"] for t in runs),
+                       "agreement": Counter(t["got"] for t in runs).most_common(1)[0][1],
+                       "answers": dict(Counter(t["got"] for t in runs).most_common())}
+                for case, runs in by_case.items()}
     return {
         "trials": len(trials),
         "invalid": len(trials) - len(valid),
         "scored": len(valid),
         "correct": correct,
         "accuracy": round(correct / len(valid), 4) if valid else 0.0,
+        "accuracy_range": spread(correct, len(valid)),
         "per_category": per_label,
+        "per_case": per_case,
         "confusion": confusion,
         "critical_real_bug_as_selector_drift": confusion["REAL_BUG"]["SELECTOR_DRIFT"],
         "consistency": {"repeats": repeats, "unanimous_cases": sum(a == 1 for a in agreement.values()),
@@ -1066,8 +1076,25 @@ def md(text, limit=200):
     return MARKDOWN.sub(r"\\\1", text)
 
 
-def ratio(part, whole):
-    return f"{part}/{whole} ({100 * part / whole:.0f}%)" if whole else f"0/0 ({NONE})"
+def spread(part, whole, z=1.96):
+    """Wilson's 95% interval for part successes out of whole, as [low, high] fractions; None without runs. It takes the
+    runs as independent, which the repeats of one case aren't, so it is if anything too narrow."""
+    if not whole:
+        return None
+    p, z2 = part / whole, z * z
+    middle = (p + z2 / (2 * whole)) / (1 + z2 / whole)
+    half = z * math.sqrt(p * (1 - p) / whole + z2 / (4 * whole * whole)) / (1 + z2 / whole)
+    return [round(max(0.0, middle - half), 4), round(min(1.0, middle + half), 4)]
+
+
+def ratio(part, whole, with_range=False):
+    if not whole:
+        return f"0/0 ({NONE})"
+    text = f"{part}/{whole} ({100 * part / whole:.0f}%"
+    if with_range:
+        low, high = spread(part, whole)
+        text += f", 95% range {100 * low:.0f}\N{EN DASH}{100 * high:.0f}%"
+    return text + ")"
 
 
 def report(meta, summary, trials):
@@ -1081,15 +1108,19 @@ def report(meta, summary, trials):
     if meta["deleted_before_agents"]:
         lines += ["Answer key deleted from the checkout before the first agent started: "
                   + ", ".join(f"`{path}`" for path in meta["deleted_before_agents"]) + ".", ""]
-    lines.append(f"**Accuracy** {ratio(s['correct'], s['scored'])} {DOT} "
+    lines.append(f"**Accuracy** {ratio(s['correct'], s['scored'], with_range=True)} {DOT} "
                  f"**Critical: REAL_BUG classified as SELECTOR_DRIFT** {s['critical_real_bug_as_selector_drift']} "
                  f"{DOT} **Invalid runs** {s['invalid']}" + (" (not scored)" if s["invalid"] else ""))
     if meta["repeats"] > 1:
         lines.append("")
         lines.append(f"**Consistency** {c['unanimous_cases']}/{c['cases']} cases gave the same answer in all "
                      f"{meta['repeats']} runs {DOT} mean agreement {100 * c['mean_agreement']:.0f}%")
+    lines += ["", "The 95% range is Wilson's interval over the scored runs. The runs of one case aren't independent, so "
+                  "it is if anything too narrow: two evals whose ranges overlap may differ by noise alone, and the per-case "
+                  "table below shows which cases vary."]
     lines += ["", "| Expected | Correct |", "| --- | --- |"]
-    lines += [f"| {label} | {ratio(v['correct'], v['total'])} |" for label, v in s["per_category"].items()]
+    lines += [f"| {label} | {ratio(v['correct'], v['total'], with_range=True)} |"
+              for label, v in s["per_category"].items()]
     columns = (*LABELS, "none")
     lines += ["", "**Confusion** (rows: expected, columns: got)", "",
               "| Expected | " + " | ".join(columns) + " |", "| --- " * (len(columns) + 1) + "|"]
@@ -1119,6 +1150,13 @@ def report(meta, summary, trials):
                          f"{md(miss['reason'] or miss['error'] or NONE)} |")
     else:
         lines.append("None.")
+    lines += ["", f"### Per case ({sum(v['agreement'] == v['runs'] for v in s['per_case'].values())} of "
+                  f"{len(s['per_case'])} unanimous)", "",
+              "Correct: the runs that gave the expected label. Agreement: the runs that gave the most common answer.", "",
+              "| Case | Expected | Correct | Agreement | Answers |", "| --- | --- | --- | --- | --- |"]
+    lines += [f"| {md(case)} | {v['expected']} | {v['correct']}/{v['runs']} | {v['agreement']}/{v['runs']} | "
+              + ", ".join(f"{label} {TIMES}{n}" for label, n in v["answers"].items()) + " |"
+              for case, v in s["per_case"].items()]
     return "\n".join(lines) + "\n"
 
 

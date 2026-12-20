@@ -200,7 +200,8 @@
 #                    mention it.
 #   evals/triage/run-eval.py  --check accepts evals/triage/cases.jsonl and lists what hide mode deletes; it rejects
 #                    a bad label and a workspace file that gives an answer away. Runs with a stub engine (every
-#                    failure SELECTOR_DRIFT, 3 cases x 2 runs) must report the expected scores, the CI prompt, the
+#                    failure SELECTOR_DRIFT, 3 cases x 2 runs) must report the expected scores, with the accuracy's
+#                    95% range (Wilson's interval) and each case's agreement, the CI prompt, the
 #                    result-file metadata and the engine's full-transcript flags (claude and opencode); a run whose
 #                    log quotes the answer key is invalid; opencode's database is created before the parallel runs;
 #                    and a missing triage.json is explained (startup error, turn limit, timeout, rejected permission,
@@ -4208,10 +4209,12 @@ set -e
 { cat "$work/eval-summary.md" "$work"/eval-results/*.json "$work/eval-args.txt" "$work/eval.log"; } \
   > "$work/eval-transcript" 2> /dev/null || true
 check_texts eval-run-with-stub-engine "$work/eval-transcript" \
-  "+**Accuracy** 2/6 (33%)" "+**Critical: REAL_BUG classified as SELECTOR_DRIFT** 2" "+**Invalid runs** 0" \
+  "+**Accuracy** 2/6 (33%, 95% range 10–70%)" "+**Critical: REAL_BUG classified as SELECTOR_DRIFT** 2" "+**Invalid runs** 0" \
   "+3/3 cases gave the same answer in all 2 runs" "+| REAL_BUG | 2 | 0 | 0 | 0 | 0 |" \
-  "+| SELECTOR_DRIFT | 2/2 (100%) |" "+| bug | shows correct total | REAL_BUG | SELECTOR_DRIFT " "+stub verdict" \
-  "-| drift |" "-### Invalid runs" "+\"engine_version\": \"9.9.9 (Claude Code)\"" "+\"model\": \"default\"" \
+  "+| SELECTOR_DRIFT | 2/2 (100%, 95% range 34–100%) |" "+| bug | shows correct total | REAL_BUG | SELECTOR_DRIFT " \
+  "+stub verdict" "+### Per case (3 of 3 unanimous)" "+| drift | SELECTOR_DRIFT | 2/2 | 2/2 | SELECTOR_DRIFT ×2 |" \
+  "+| bug | REAL_BUG | 0/2 | 2/2 | SELECTOR_DRIFT ×2 |" "+\"accuracy_range\": [" "+\"per_case\": {" \
+  "-| drift | logs in with valid credentials |" "-### Invalid runs" "+\"engine_version\": \"9.9.9 (Claude Code)\"" "+\"model\": \"default\"" \
   "+\"blob\": \"$(git -C "$root" hash-object agents/common/triage.md)\"" "+\"deleted_before_agents\": []" \
   "+Triage every failure in results/failures.json" "+App URL: not provided." "+--max-turns" "+stream-json" \
   "+--no-session-persistence" "+drift run 1: expected SELECTOR_DRIFT, got SELECTOR_DRIFT" "+\"snapshots\": true" \
@@ -4274,7 +4277,7 @@ set -e
   2> /dev/null || true
 check_texts eval-opencode-transcript "$work/eval-oc-transcript" "+deepseek/deepseek-flash" "+--format" \
   "-stream-json" "+/trials/drift-r1/engine-data tmp=" "+/trials/bug-r1/engine-data tmp=" "+/trials/drift-r1/tmp" \
-  "+**Accuracy** 0/1 (0%)" "+**Invalid runs** 1 (not scored)" \
+  "+**Accuracy** 0/1 (0%, 95% range 0–79%)" "+**Invalid runs** 1 (not scored)" \
   "+the log quotes the answer key (the why of drift, bug and env)" \
   "+| bug | shows correct total | REAL_BUG | none | no triage.json: opencode failed before the agent took a step (exit code 1): Unexpected error: database is locked |"
 # When the agent writes no triage.json, the report must say why. The texts are from real runs: opencode failing at
@@ -4334,6 +4337,39 @@ check_texts eval-explains-missing-output "$work/eval-missing.log" \
   "+tried: tried to write /tmp/triage.json instead of results/triage.json" \
   "+last-words: the agent stopped without writing it (opencode exit code 0); its last message: \"No idea.\"" \
   "+wrong-place: wrote triage.json instead of results/triage.json"
+# The accuracy's 95% range is Wilson's interval (none without runs), and the per-case agreement counts the most common
+# answer. eval-triage.yml runs 5 repeats by default, which the report needs to show the noise.
+set +e
+python3 - "$root/evals/triage/run-eval.py" "$root/.github/workflows/eval-triage.yml" > "$work/eval-range.log" 2>&1 <<'PY'
+import importlib.util
+import sys
+
+import yaml
+
+spec = importlib.util.spec_from_file_location("run_eval", sys.argv[1])
+ev = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(ev)
+problems = []
+for (part, whole), want in (((93, 93), [0.9603, 1.0]), ((2, 6), [0.0968, 0.7]), ((50, 100), [0.4038, 0.5962]),
+                            ((0, 5), [0.0, 0.4345]), ((0, 0), None)):
+    if ev.spread(part, whole) != want:
+        problems.append(f"spread({part}, {whole}) = {ev.spread(part, whole)}, want {want}")
+if ev.ratio(99, 102, with_range=True) != "99/102 (97%, 95% range 92\N{EN DASH}99%)":
+    problems.append(f"ratio: {ev.ratio(99, 102, with_range=True)}")
+trials = [{"case": "c", "expected": "ENV", "got": got, "invalid": ""} for got in ("ENV", "ENV", "REAL_BUG", "ENV", "ENV")]
+case = ev.score(trials, 5)["per_case"]["c"]
+if case != {"expected": "ENV", "runs": 5, "correct": 4, "agreement": 4, "answers": {"ENV": 4, "REAL_BUG": 1}}:
+    problems.append(f"per_case: {case}")
+workflow = yaml.safe_load(open(sys.argv[2], encoding="utf-8"))
+repeats = (workflow.get("on") or workflow.get(True))["workflow_dispatch"]["inputs"]["repeats"]
+if repeats.get("default") != 5:
+    problems.append(f"eval-triage.yml's repeats default: {repeats.get('default')}")
+print("\n".join(problems) or "the range, the per-case agreement and 5 repeats by default")
+sys.exit(1 if problems else 0)
+PY
+code=$?
+set -e
+if [ "$code" -eq 0 ]; then ok "eval-accuracy-range-and-agreement"; else bad "eval-accuracy-range-and-agreement" "$(cat "$work/eval-range.log")"; fi
 # A multi-line error is the reporter's own text (the real Kestrel cases, the boundary cases) and must reach the JUnit
 # report unchanged; a one-line error is completed the way Playwright prints it.
 set +e
@@ -4631,7 +4667,7 @@ check_texts eval-hide-answers-in-ci "$work/hide-transcript" \
   "+  notes.txt  (drift: its why" "+  tests/run-tests.sh  (drift: its why" "+  .git/  (" \
   "+Answer key deleted from the checkout before the first agent started" \
   "+drift run 1: got SELECTOR_DRIFT" "-run 1: expected" "+No such file or directory" "-never-shown-to-the-agent" \
-  "+**Accuracy** 1/2 (50%)" "+**Critical: REAL_BUG classified as SELECTOR_DRIFT** 1" "+**Invalid runs** 1 (not scored)" \
+  "+**Accuracy** 1/2 (50%, 95% range 9–91%)" "+**Critical: REAL_BUG classified as SELECTOR_DRIFT** 1" "+**Invalid runs** 1 (not scored)" \
   "+### Invalid runs (1 of 3)" "+| env | 1 | SELECTOR_DRIFT | the log mentions cases.jsonl" \
   "+\"invalid\": 1," "+\"scored\": 2," "+\"invalid\": \"the log mentions cases.jsonl"
 present=""

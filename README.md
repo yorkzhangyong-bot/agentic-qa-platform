@@ -1578,8 +1578,9 @@ These are **not** detected by the scripts and must be checked by the reviewer (t
     `publish` runs against a stub `gh` (new issues, a comment on an open issue, failed `gh` calls, missing and
     stray reports) and must always exit 0;
   - `evals/triage/run-eval.py`: `--check` must accept the cases and reject a workspace file that gives an answer
-    away. Runs with a stub engine must report the expected scores, mark a run that reads the answer key as
-    invalid, and say why an agent wrote no `triage.json`. Each run must get its own folder, and a case's runs
+    away. Runs with a stub engine must report the expected scores, with the accuracy's 95% range (Wilson's
+    interval) and each case's agreement, mark a run that reads the answer key as invalid, and say why an agent
+    wrote no `triage.json`. `eval-triage.yml` must run 5 repeats by default. Each run must get its own folder, and a case's runs
     must not overlap. Each case's `error-context.md` files must be built as Playwright writes them, in the folder
     Playwright names, and only with `--snapshots`. A case's app log must reach its workspace as
     `results/app-log.txt`, with the sentence the triage step adds to the prompt, only with `--app-logs`; an app log
