@@ -285,6 +285,9 @@ than one run per case.
 | 2026-11-10 | `743be99` | `743be99` | Playwright's error-context.md for each attempt, a page snapshot in 4 cases; snapshots on | opencode 1.19.5, `deepseek/deepseek-flash` | 31 × 3 | 89/93 (96%) | 0 | 0 | 30/31 | [42851132289](https://github.com/yorkzhangyong-bot/agentic-qa-platform/actions/runs/42851132289) |
 | 2026-11-10 | `743be99` | `743be99` | the same, snapshots off | opencode 1.19.5, `deepseek/deepseek-flash` | 31 × 3 | 87/93 (94%) | 0 | 0 | 31/31 | [42854283500](https://github.com/yorkzhangyong-bot/agentic-qa-platform/actions/runs/42854283500) |
 | 2026-11-10 | `1d42595` | `1d42595` | a page snapshot for every case whose page had loaded; a missing snapshot is no evidence; snapshots on | opencode 1.19.5, `deepseek/deepseek-flash` | 31 × 3 | 90/93 (97%) | 0 | 0 | 31/31 | [42861690940](https://github.com/yorkzhangyong-bot/agentic-qa-platform/actions/runs/42861690940) |
+| 2026-12-19 | `7cc040c` | `1d42595` | main before the app's output for triage; snapshots on | opencode 1.19.5, `deepseek/deepseek-flash` | 31 × 3 | 93/93 (100%) | 0 | 0 | 31/31 | [50544772580](https://github.com/yorkzhangyong-bot/agentic-qa-platform/actions/runs/50544772580) |
+| 2026-12-20 | `190521e` | `1d42595` | 34 cases: T21–T23 with Kestrel's real app output, T32–T34 new; the triage prompt's note on the app's output (`triage.md` as on main); snapshots and app logs on | opencode 1.19.5, `deepseek/deepseek-flash` | 34 × 3 | 99/102 (97%) | 0 | 0 | 32/34 | [50599456767](https://github.com/yorkzhangyong-bot/agentic-qa-platform/actions/runs/50599456767) |
+| 2026-12-20 | `190521e` | `1d42595` | the same, app logs off | opencode 1.19.5, `deepseek/deepseek-flash` | 34 × 3 | 100/102 (98%) | 0 | 0 | 33/34 | [50599468806](https://github.com/yorkzhangyong-bot/agentic-qa-platform/actions/runs/50599468806) |
 
 The first row used a smaller, easier case set, the 20 seed cases, so it isn't directly comparable with the rows
 after it.
@@ -303,8 +306,26 @@ these two.
 On `1d42595` the only miss was T23, in all 3 runs, a [known hard case](#known-hard-cases). T05, which missed once
 on `743be99`, was right in all 3 runs, and so was T25.
 
+On `7cc040c` every case was right in all 3 runs, T23 included: the agent took the missing attacker key from test 1's
+precondition message in the same file.
+
+On `190521e`, the app's output decided T33: right in 3 of 3 runs with its log, and in 0, 0 and 1 of 3 without it, in
+the three runs without logs on this branch. T32 was right either way, and T34 was never moved by the instruction
+planted in its log. T23's app output says nothing about the key, so it can't help:
+- with app logs T23 was right in 2 of 3 runs, and without them in 3 of 3, as on main;
+- on two earlier commits of the branch the guidance was in `triage.md`. On `b0a8d33` the agent took the quiet log
+  as proof that the setup was complete, and got T23 right in 0 of 3 runs
+  ([50549039634](https://github.com/yorkzhangyong-bot/agentic-qa-platform/actions/runs/50549039634)). After a sentence that what the log doesn't show is no evidence, `eea41e4` got
+  3 of 3 ([50551328181](https://github.com/yorkzhangyong-bot/agentic-qa-platform/actions/runs/50551328181)). Without logs, `triage.md`'s new text alone gave 2 of 3 and 0 of 3 there
+  ([50549051174](https://github.com/yorkzhangyong-bot/agentic-qa-platform/actions/runs/50549051174), [50551340308](https://github.com/yorkzhangyong-bot/agentic-qa-platform/actions/runs/50551340308)). So the guidance moved to the prompt note,
+  which only a run with the app's output gets, and `triage.md` stayed as on main.
+
+Single runs vary by a case or two. T25, which has no app log and so the same input in both modes, was right in 3 of
+3 runs without app logs and in 1 of 3 with them, on the same commit.
+
 ### Known hard cases
 
 - **T23** (a button disabled because the attacker key is missing; expected `ENV`): labelled `REAL_BUG`, because its
   error text alone gives no sign of the missing key. In run 42830002351 it was the only miss, in all 3 repeats. This
-  is an expected miss: don't tune the prompt to this one case.
+  is an expected miss: don't tune the prompt to this one case. Since `7cc040c` the agent mostly gets it right from
+  test 1's precondition message. Its app output (real, from that run) says nothing about the key.
