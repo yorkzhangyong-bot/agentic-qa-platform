@@ -219,7 +219,10 @@
 #                    report for the file (a one-line error with one is still completed), an attempt without an
 #                    "Error Context:" line gets one, and a malformed snapshot or path is refused. --no-snapshots
 #                    writes no such file, with the same report, and its
-#                    result file says so. A case's app log reaches its workspace (results/app-log.txt) with the
+#                    result file says so. A case that names a project (evals/triage/projects/<name>/) gets that
+#                    project's files and no others, and its error-context.md files take their test source from it
+#                    (T35, checked against its real Kestrel run), while a case without one keeps the sample project
+#                    (T22's frame); --check refuses a project that isn't a folder there. A case's app log reaches its workspace (results/app-log.txt) with the
 #                    triage step's APP_LOG_PROMPT in its prompt, only with --app-logs; a leaky app log, and a triage
 #                    step that no longer adds APP_LOG_PROMPT, are refused. Hide mode (CI set) runs on a scratch clone: it must delete all of
 #                    evals/ and the rest of the answer key, .git included, before the stub agent looks for it, report
@@ -4691,6 +4694,72 @@ if [ "$code" -eq 0 ] && [ "$snap_ok" -eq 1 ]; then
 else
   bad "eval-snapshots-switch" "$(cat "$work/eval-snapshots.log" "$work"/eval-dry-*.log "$work/eval-off.log" 2> /dev/null | tail -n 30)"
 fi
+# A case that names a project ("project") gets the files of evals/triage/projects/<name>/ and no others, and its
+# error-context.md files take their test source from them. T35, from Kestrel run 48555337621, is checked against
+# that run's own files: attempt 1's frame is the page object's line 219, where the sample project's copy of that page
+# object is from another commit. T22, without a project, keeps the sample project's fixtures/kestrel.ts:162. --check
+# refuses a project that isn't a folder in evals/triage/projects/.
+project_ok=1
+(cd "$root" && env -u CI SKIP_MCP_WARMUP=1 python3 evals/triage/run-eval.py --dry-run --keep --only T35,T22 \
+  --work-dir "$work/eval-project-dry" > "$work/eval-project-dry.log" 2>&1) || project_ok=0
+set +e
+python3 - "$work/eval-project-dry/trials" > "$work/eval-project.log" 2>&1 <<'PY'
+import subprocess
+import sys
+from pathlib import Path
+
+trials = Path(sys.argv[1])
+problems = []
+ws = trials / "T35-r1" / "workspace"
+files = subprocess.run(["git", "ls-files"], cwd=ws, capture_output=True, text=True).stdout.split()
+want = {"playwright.config.ts", "tests/e2e-browser/retrieval-controls.spec.ts", "tests/pages/KestrelApp.ts",
+        "tests/pages/navigation.ts", "tests/e2e-browser/pages/RunLogViewer.ts"}
+if not want <= set(files) or {"tests/e2e-browser/cart.spec.ts", "tests/e2e-browser/adaptive-attack.spec.ts"} & set(files):
+    problems.append(f"T35's workspace must hold its project's files and no others: {files}")
+folder = "retrieval-controls-1-shows-386f6-R-005-FR-012-FR-013-SC-007--chromium"
+first = (ws / "test-results" / folder / "error-context.md").read_text(encoding="utf-8")
+retry = (ws / "test-results" / f"{folder}-retry1" / "error-context.md").read_text(encoding="utf-8")
+for name, text, wanted in (
+        ("attempt 1", first, ["- Location: tests/e2e-browser/retrieval-controls.spec.ts:104:1",
+                              "Error: locator.click: Test timeout of 60000ms exceeded.\nCall log:",
+                              "- generic [ref=e138]: 0 runs", "No runs yet for this target.",
+                              "> 219 |     await select.click();",
+                              "^ Error: locator.click: Test timeout of 60000ms exceeded."]),
+        ("the retry", retry, ["Error: expect(received).toEqual(expected) // deep equality",
+                              'combobox "Open a run" [ref=e357]',
+                              "> 158 |   expect(await viewer.parsedLines()).toEqual(lines);"])):
+    problems += [f"T35's error-context.md of {name} lacks {item!r}" for item in wanted if item not in text]
+t22 = [path.read_text(encoding="utf-8") for path in (trials / "T22-r1" / "workspace").glob("test-results/*/error-context.md")]
+if not t22 or not all("> 162 |     expect(response.status()" in text for text in t22):
+    problems.append("T22's error-context.md files must keep the sample project's fixtures/kestrel.ts:162")
+print("\n".join(problems))
+sys.exit(1 if problems else 0)
+PY
+code=$?
+set -e
+if [ "$code" -eq 0 ] && [ "$project_ok" -eq 1 ]; then
+  ok "eval-case-project"
+else
+  bad "eval-case-project" "$(cat "$work/eval-project.log" "$work/eval-project-dry.log" 2> /dev/null | tail -n 30)"
+fi
+python3 - "$root/evals/triage/cases.jsonl" > "$work/eval-project-bad.jsonl" <<'PY'
+import json
+import sys
+
+t35 = next(json.loads(line) for line in open(sys.argv[1], encoding="utf-8") if line.startswith('{"id": "T35"'))
+for n, name in enumerate(("no-such-project", "../project", "kestrel-ad31e50/tests", ".", 7), 1):
+    print(json.dumps(dict(t35, id=f"p{n}", project=name, why=f"never-shown-to-the-agent {n}")))
+PY
+set +e
+(cd "$root" && python3 evals/triage/run-eval.py --check --cases "$work/eval-project-bad.jsonl" \
+  > "$work/eval-project-bad.log" 2>&1)
+code=$?
+set -e
+if [ "$code" -eq 1 ]; then code=0; else code=99; fi   # refused, with exit 1; check_texts wants 0 when all is as expected
+check_texts eval-refuses-an-unknown-project "$work/eval-project-bad.log" \
+  "+line 1 (p1): project, if set, must name a folder in evals/triage/projects/" \
+  "+line 2 (p2): project, if set" "+line 3 (p3): project, if set" "+line 4 (p4): project, if set" \
+  "+line 5 (p5): project, if set"
 # A case's app log ("app_log"): its workspace gets it as results/app-log.txt, and its prompt APP_LOG_PROMPT, as the
 # triage step does with app_start_command when the test job kept the app's output; a case without one gets neither,
 # and --no-app-logs gives no case either. The result file and the report say which. The eval also refuses an app log

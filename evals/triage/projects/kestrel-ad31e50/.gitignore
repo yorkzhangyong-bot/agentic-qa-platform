@@ -1,0 +1,39 @@
+# Kestrel runtime data (the SQLite database)
+/data/
+
+# Python
+.venv/
+venv/
+__pycache__/
+*.pyc
+*.egg-info/
+dist/
+.pytest_cache/
+
+# Local secrets
+.env
+.streamlit/secrets.toml
+
+# QA pipeline artifacts (coverage, mutation, logs)
+.coverage
+.mutmut-cache
+mutmut-results.xml
+qa-*.log
+email-body.txt
+
+# Sacrificial HS-code target
+targets/hs_code/.venv/
+targets/hs_code/.env
+
+# Editors and OS files
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
+*.tmp
+*.swp
+
+node_modules/
+playwright-report/
+test-results/
+results/
