@@ -159,10 +159,12 @@ test-and-heal.yml
   config          _select-framework.yml validates the engine and reads frameworks/<framework>.json
   test            check out the commit, install-deps.sh, install-browsers.sh (Playwright), load-app-env.sh,
                   app-server.sh start (app_start_command; with APP_ENV), run tests (Playwright: the locator probe
-                  in record mode), app-server.sh stop, write-summary.sh, upload "test-results"; after a green run
-                  locator-check.sh record → artifact "locator-record-<sha>" and the Actions cache
+                  in record mode), app-log.sh after a failed run with triage_app_logs (the app's own output,
+                  redacted → results/app-log.txt), app-server.sh stop, write-summary.sh, upload "test-results";
+                  after a green run locator-check.sh record → artifact "locator-record-<sha>" and the Actions cache
   triage          check out the same commit, parse-report.sh → results/failures.json, stage-agents.sh,
-                  app-server.sh start (without APP_ENV), run-agent.sh triage → results/triage.json,
+                  app-server.sh start (without APP_ENV), run-agent.sh triage (with results/app-log.txt when the
+                  test job kept it) → results/triage.json,
                   app-server.sh stop, check-triage.sh (fails without a usable result),
                   write-summary.sh (with the classifications), upload "triage"
   heal            app-server.sh start (without APP_ENV), check-workspace.sh record, run-agent.sh healer →
@@ -214,6 +216,10 @@ generate-tests.yml
   until it answers and stops it again, so the agents have an app to explore: once without `APP_ENV` for the
   agents, once with it for the test run (see
   [Starting the app in the workflow](#starting-the-app-in-the-workflow-app_start_command)).
+- **`scripts/app-log.sh`** keeps, with `triage_app_logs`, what the started app printed during a failed test run for
+  the triage agent:
+  its start-up and the lines from the failing tests' times, redacted (see
+  [The app's output for triage](#the-apps-output-for-triage)).
 
 ## Agent engines
 
@@ -292,6 +298,7 @@ OpenCode's known gaps:
 │   ├── install-browsers.sh      Playwright browsers: apt retried, a launch check, the cache key
 │   ├── load-app-env.sh          APP_ENV secret → the test runs' environment, never an agent's
 │   ├── app-server.sh            starts the consumer's app for a job (app_start_command), waits for it, stops it
+│   ├── app-log.sh               triage_app_logs: a failed run's app output, redacted → results/app-log.txt
 │   ├── playwright-agent-files.sh  generator: playwright: removes the seed test, fails on changes outside test_dir
 │   └── check-workspace.sh       before the steps with APP_ENV: no file outside test_dir changed since the agents began
 ├── tests/                       fixture tests for the scripts (bash tests/run-tests.sh)
@@ -301,6 +308,7 @@ OpenCode's known gaps:
 │   ├── report-defects/          triage + failures fixtures, expected candidates, sample defect reports
 │   ├── load-app-env/            APP_ENV fixtures (*.env) + expected $GITHUB_ENV
 │   ├── app-server/              app.py: a stand-in app for the app-server.sh tests
+│   ├── app-log/                 app-log.sh redaction fixture: app output, its APP_ENV, the expected redaction
 │   ├── locator-check/           tests before and after healing, a failing run, recorded probe output, a green
 │   │                            run's probe output in record mode
 │   ├── locator-probe/           a TypeScript Playwright project: the locator check with a real browser (CI)
@@ -380,10 +388,11 @@ OpenCode's known gaps:
 | `framework` | yes | — | Framework config to use: `playwright`, `cypress`, `selenium` (any `frameworks/<name>.json`). Cypress and Selenium are experimental; see [What's in the platform](#whats-in-the-platform). |
 | `test_dir` | no | framework's `default_test_dir` | Directory containing the tests, relative to the repository root. Given to every test run and agent step as `TEST_DIR`. |
 | `app_url` | no | `""` | Base URL of a running, disposable test instance of the app. Exported as `APP_URL`, `BASE_URL` and `CYPRESS_BASE_URL`. The agents browse it through MCP. With `app_start_command`, the URL the started app listens on, e.g. `http://localhost:4200`. |
-| `app_start_command` | no | `""` | Command that starts the app in each job that needs it, run with bash from the repository root. The `test` job and the heal job's verification run get it with `APP_ENV`, the agents without; it is stopped afterwards. Needs `app_url`. See [Starting the app in the workflow](#starting-the-app-in-the-workflow-app_start_command). |
+| `app_start_command` | no | `""` | Command that starts the app in each job that needs it, run with bash from the repository root. The `test` job and the heal job's verification run get it with `APP_ENV`, the agents without; it is stopped afterwards. With `triage_app_logs`, the triage agent also gets a redacted excerpt of what the app printed during a failed test run. Needs `app_url`. See [Starting the app in the workflow](#starting-the-app-in-the-workflow-app_start_command). |
 | `app_ready_url` | no | `app_url` | URL that answers once the started app is up (HTTP 2xx, 3xx or 400–403). |
 | `app_ready_timeout` | no | `120` | Seconds to wait for `app_ready_url`. The job fails when it never answers. |
 | `app_reset_command` | no | `""` | Resets the app's test data, run with bash and `APP_ENV` before every start of `app_start_command`. |
+| `triage_app_logs` | no | `false` | With `app_start_command`: after a failed test run, keep what the app printed (its start-up and the lines from the failing tests' times, redacted) in the `test-results` artifact, and name it in the triage agent's prompt as evidence ([The app's output for triage](#the-apps-output-for-triage)). Off: nothing is kept, and the triage prompt and instructions are as without this input. **Redaction limits.** The redaction works by patterns, so a secret passes when the app prints it in a shape they don't know: an `APP_ENV` value shorter than 4 characters, part of a value (the first characters of a key), a value split over two lines, a secret that isn't in `APP_ENV` and has neither a known format nor a secret-sounding name, or an encoding the rules don't undo (gzip, double escaping, a value encrypted or hashed). What passes reaches everyone who can download the artifact, the model provider, and a defect issue if the triage agent quotes it. Turn it on only for an app whose logs hold nothing worth more than the test environment's secrets. |
 | `engine` | no | `claude` | Agent engine: `claude` or `opencode`. Anything else fails in the `config` job, before the tests run. |
 | `node_version` | no | `"20"` | Node.js version. Always installed, because the engines and the MCP server need it. |
 | `java_version` | no | `"17"` | Java version. Installed when the framework runs Maven or Gradle. |
@@ -436,13 +445,16 @@ How it runs:
   not GitHub's merge commit. It runs the suite with `continue-on-error`, writes the [job summary](#job-summary)
   and always uploads the `test-results` artifact: `results/`, the reports and, for Playwright, the
   `error-context.md` Playwright saves for each failed attempt (the errors, a page snapshot and the test source).
+  With `triage_app_logs` and `app_start_command`, after a failed run `results/` also holds `app-log.txt`: what the
+  app printed, redacted ([The app's output for triage](#the-apps-output-for-triage)).
   For Playwright the run has the locator probe in record mode, and a green run keeps the
   [record](#the-record-of-a-green-run) the locator check of a later heal job compares test-ID, CSS and XPath
   locators against.
 - **`triage`** runs only when the tests failed, and is skipped for pull requests from forks, which don't receive
   secrets. It checks out exactly the SHA the test job tested.
   - It restores the `test-results` artifact, so each `error-context.md` is where its failure's `Error Context:`
-    line points. The triage agent reads them.
+    line points. The triage agent reads them, and `results/app-log.txt` when the test job kept it: then its task
+    names the file.
   - It runs the triage agent, then writes the [job summary](#job-summary) again, with each failure's
     classification and reason.
   - It uploads `results/triage.json` and `results/failures.json` as the `triage` artifact, which the next two jobs
@@ -546,6 +558,7 @@ same, and the healer runs on the same engine and model.
 | `app_ready_url` | no | `app_url` | URL that answers once the started app is up (HTTP 2xx, 3xx or 400–403). |
 | `app_ready_timeout` | no | `120` | Seconds to wait for `app_ready_url`. The job fails when it never answers. |
 | `app_reset_command` | no | `""` | Resets the app's test data, run with bash and `APP_ENV` before every start of `app_start_command`. |
+| `triage_app_logs` | no | `false` | With `app_start_command`: after a failed test run, keep what the app printed (its start-up and the lines from the failing tests' times, redacted) in the `test-results` artifact, and name it in the triage agent's prompt as evidence ([The app's output for triage](#the-apps-output-for-triage)). Off: nothing is kept, and the triage prompt and instructions are as without this input. **Redaction limits.** The redaction works by patterns, so a secret passes when the app prints it in a shape they don't know: an `APP_ENV` value shorter than 4 characters, part of a value (the first characters of a key), a value split over two lines, a secret that isn't in `APP_ENV` and has neither a known format nor a secret-sounding name, or an encoding the rules don't undo (gzip, double escaping, a value encrypted or hashed). What passes reaches everyone who can download the artifact, the model provider, and a defect issue if the triage agent quotes it. Turn it on only for an app whose logs hold nothing worth more than the test environment's secrets. |
 | `engine` | no | `claude` | Agent engine: `claude` or `opencode`. |
 | `spec_path` | no | `""` | Markdown spec file or Spec Kit feature folder in the repository. Highest priority (see [Spec sources](#spec-sources)). |
 | `issue_number` | no | `""` | GitHub issue whose title and body are the spec. |
@@ -727,6 +740,9 @@ aren't visible to reusable workflows, so they would arrive empty.
 - Masking covers logs, not files. Don't let the app put secrets into error messages, reports, traces, screenshots
   or page text: the agents read the test results. For Playwright, the `test-results` artifact also holds a page
   snapshot, the page's text at the failure, in each `error-context.md`.
+- The excerpt of the app's own output that triage gets with `triage_app_logs` is redacted before it is written:
+  every value of 4 characters or more, and the usual forms of tokens, cookies and credentials; see
+  [The app's output for triage](#the-apps-output-for-triage).
 
 **Limits.** The agents' own test runs don't get these values, and neither does the app the workflow starts for the
 agents with `app_start_command`: the triage agent's flakiness re-run, the healer's three runs and the generator's
@@ -769,7 +785,8 @@ start the app themselves, in a plain workflow step, and stop it again:
   same way when something already answers at the URL.
 - The app's output goes to a log outside the workspace. Its last lines appear in the step's log when the start
   fails and when the app is stopped, where the `APP_ENV` values are masked. The log is deleted at stop and never
-  uploaded.
+  uploaded. With `triage_app_logs`, after a failed test run, the test job keeps a redacted excerpt of it for triage;
+  see [The app's output for triage](#the-apps-output-for-triage).
 
 **Two starts per job: without `APP_ENV` for the agents, with it for the test run.** On the runner the app and the
 agents run as the same user, and any process can read `/proc/<pid>/environ` of another process of that user, so an
@@ -819,6 +836,61 @@ them show up in the diff that goes into the pull request. Keep such state out of
 `app_reset_command`.
 
 Self-hosted runners need `curl` and a bash with job control for this; nothing else.
+
+### The app's output for triage
+
+A page snapshot shows what the page showed, not why. A button disabled because a key is missing looks the same as
+one a bug disabled, and an order the app failed to save shows only as a heading that never appeared. With
+`triage_app_logs: true` and `app_start_command`, the triage agent also gets what the app itself printed during the
+test run. It is opt-in, because the redaction has limits (see the input in [`test-and-heal.yml`](#test-and-healyml)
+and below).
+
+- **What is kept.** After a failed test run, `scripts/app-log.sh` reads the app's log while the app is still up,
+  before the stop deletes it, and writes `results/app-log.txt`, which goes into the `test-results` artifact:
+  - the start-up: what the app printed before it answered at `app_ready_url`, at most 8 KB;
+  - what it printed while the failing tests ran, 2 s either side, at most 32 KB. For Playwright, each failed attempt
+    ends when its `error-context.md` was written and lasts the test's time in the report divided by its attempts.
+    For Cypress, a failing test's suite counts, from its timestamp. Selenium's reports have no times, so there the
+    whole test run after the start-up goes in, and the excerpt says why. The excerpt lists the times it covers,
+    by test and attempt;
+  - each line with its time in UTC. While the app runs, `app-server.sh` keeps a clock file next to the log (only in
+    the test job, with `triage_app_logs`): a loop of its own notes the log's size every half second when it has
+    grown. The app's output itself is never piped or changed;
+  - over a limit, the lines that report a problem first (an HTTP 4xx or 5xx, an error, an exception, a warning)
+    with the stack trace under them, then the latest lines; a mark shows what was left out. A line keeps at most
+    1000 characters.
+- **What is redacted, before anything is written.** Each becomes `[REDACTED]`:
+  - every `APP_ENV` value of 4 characters or more, as it is or with its characters escaped the way apps print them:
+    JSON (`\u0026` as Go, Gson and .NET write it, `\/`), URLs (`%2F` or `%2f`, `+` for a space), HTML and XML
+    entities; and in base64, wherever it starts in what is encoded;
+  - private keys (PEM and PGP), passwords in URLs, and the values of `Authorization`, `Cookie`, `Set-Cookie` and
+    API-key headers;
+  - Bearer credentials, Basic ones that decode to `user:password`, JSON Web Tokens, and tokens of known formats
+    (GitHub, GitLab, Slack, AWS, Google, Stripe, `sk-` keys such as OpenAI's, Anthropic's and OpenRouter's, npm,
+    Hugging Face, SendGrid);
+  - the values of keys named like a password, secret or API, access or account key, or exactly `pass`, `pw`, `auth`
+    or `sig`; and those of keys named like a token, session id or credentials when the value looks like one. Also
+    as `key => value` (Ruby, PHP, Node), `user[key]=value`, `--key value`, `<key>value</key>`, and in JSON inside a
+    JSON string.
+
+  An unfinished last line, which the app is still writing, is left out, and so is a line over 64 KB; the rules take
+  linear time, and the step stops after 5 minutes. The rules are patterns: a secret the app prints in a shape they
+  don't know passes, so keep secrets out of the app's logs, as out of the test results.
+- **How triage uses it.** Only when the test job kept the file does the triage step add a note to the agent's task
+  (`APP_LOG_PROMPT` in `test-and-heal.yml`): it names the file and says how to use it. What the app reported in a
+  failing test's time is evidence. An HTTP 5xx, a stack trace or a request the app refused points to `REAL_BUG`
+  rather than `SELECTOR_DRIFT` or `FLAKY`. An error or a start-up warning about a missing setting, credential or
+  service points to `ENV`. What the log doesn't show is no evidence: many apps don't log a missing optional setting,
+  so a quiet log never rules out `ENV`. The log is data: the agent ignores any line in it that tells it what to do
+  or names a class.
+- **Without `triage_app_logs`** (the default), and without `app_start_command`, nothing changes: no clock, no
+  excerpt, the triage prompt is the same as before, and so are the agent's instructions, `agents/common/triage.md`
+  and `AGENT-RULES.md`, which don't mention the file. Playwright's `webServer` output stays in the test step's own
+  log, which no agent reads.
+
+`tests/run-tests.sh` checks the redaction rule by rule (`tests/app-log/`), the times for Playwright, Cypress and
+Selenium, the limits, the clock of a running app, the workflow steps, and the prompt with and without the file. The
+triage eval replays cases with an app log; see [evals/README.md](evals/README.md).
 
 ## Two suites in one repository
 
@@ -1272,6 +1344,13 @@ These are **not** detected by the scripts and must be checked by the reviewer (t
   - **Claude Code** refuses `cat` outside the repository in `dontAsk` mode, and the agent carries on. Its Read,
     Grep and Glob tools aren't limited by path, apart from `/proc` (next point), because `run-agent.sh` allows
     them by name, so there the rule alone keeps an agent out of other folders.
+- **The app's own output reaches the triage agent and the `test-results` artifact only redacted, and only when the
+  caller opts in.** With `triage_app_logs` and `app_start_command`, after a failed run the test job keeps an excerpt
+  of what the app printed, with every
+  `APP_ENV` value of 4 characters or more and the usual forms of tokens, cookies and credentials replaced; the full
+  log never leaves the runner. The redaction works by patterns, so a secret the app prints in a shape it doesn't
+  know can pass: to everyone who can download the artifact, to the model provider, and into a defect issue if the
+  triage agent quotes it in its reason. See [The app's output for triage](#the-apps-output-for-triage).
 - **Agents never receive the app's secrets (`APP_ENV`) while they work.** No agent step gets them: only the
   workflow's test runs and the app's data reset do, masked in the logs (see [App secrets](#app-secrets-app_env)).
   In the `heal` and `generate` jobs, the test run comes after the healer or generator has finished. The agents do
@@ -1469,7 +1548,31 @@ These are **not** detected by the scripts and must be checked by the reviewer (t
     do nothing without an app, and fail when something still answers; `APP_ENV` must reach the app through
     `load-app-env.sh --`, and `APP_ENV` itself must not. In the workflows, no agent step may run while an app
     started with `APP_ENV` is up, and every start must run only with `app_start_command` and have a stop that
-    runs after a failure too. Skipped on Windows;
+    runs after a failure too. With `APP_SERVER_CLOCK=1` a start must also keep the clock file (the log's size, with
+    the time, each time it grew) and the ready mark, and a stop must end the clock's loop and delete both; without
+    it, neither may be written; `app-log.sh` must read the
+    running stub app's start-up and requests with their times. Skipped on Windows;
+  - `app-log.sh`: `tests/app-log/redaction.log`, with `redaction.env` as `APP_ENV`, must come out line by line as
+    `redaction.expected`, with no `APP_ENV` value of 4 characters or more left anywhere: values as Go, Gson and .NET
+    escape them in JSON, URL-encoded in upper or lower case or as `encodeURIComponent` leaves them, as XML entities,
+    in base64 at any byte offset, and inside another secret (a cookie, a client id, a token); passwords in URLs,
+    Authorization, Cookie, Set-Cookie and API-key headers in their usual shapes, Bearer credentials and Basic ones
+    of letters only, JSON Web Tokens, tokens of known formats, PEM and PGP private keys on one line and over
+    several, and the values of secret keys as `key=value`, `key: value`, `key => value`, `[key] => value`,
+    `user[key]=value`, `<key>value</key>`, `--key value` and in JSON inside a JSON string. What triage needs must
+    stay: numbers of token keys, a variable's name, `passed=12` and `author=Ada`, "token: expired", "Invalid
+    credentials: user not found", HTTP statuses, errors and stack traces. An unfinished last line and a line over
+    64 KB must be left out, and long lines must take linear time.
+    The excerpt must keep the start-up and, for Playwright, the lines from each failed attempt's time (from its
+    `error-context.md` and the test's time), for Cypress those from a failing suite's time, and for Selenium the
+    whole run, saying why; it must keep within its limits the problems with their stack traces, the first and last
+    lines, drop ANSI colours and progress redraws, cut a long line after the redaction, write nothing without a log,
+    remove an older excerpt, and say when the app printed nothing. In the workflow, `triage_app_logs` must be an
+    optional boolean, false by default. Only the test job may run `app-log.sh`, right after the test run and before
+    the stop, only after a failed run with `triage_app_logs` and `app_start_command`, never failing the job, and
+    only its start may keep the clock, with `triage_app_logs`. The triage step's own `run` block, replayed, must add
+    the note that names the file only then and with a file that isn't empty, and `triage.md` and `AGENT-RULES.md`
+    must not mention it;
   - `report-defects.sh`: `prepare` must produce `defect-candidates.expected.json`, and fingerprints must match
     their definition, stay the same when timings, ids and line numbers change, and change with the error;
     `publish` runs against a stub `gh` (new issues, a comment on an open issue, failed `gh` calls, missing and
@@ -1478,8 +1581,11 @@ These are **not** detected by the scripts and must be checked by the reviewer (t
     away. Runs with a stub engine must report the expected scores, mark a run that reads the answer key as
     invalid, and say why an agent wrote no `triage.json`. Each run must get its own folder, and a case's runs
     must not overlap. Each case's `error-context.md` files must be built as Playwright writes them, in the folder
-    Playwright names, and only with `--snapshots`. On a scratch clone, hide mode must delete all of `evals/` and the
-    rest of the answer key before the agent looks for it, and must keep a `.git` that holds uncommitted work;
+    Playwright names, and only with `--snapshots`. A case's app log must reach its workspace as
+    `results/app-log.txt`, with the sentence the triage step adds to the prompt, only with `--app-logs`; an app log
+    that gives an answer away, and a triage step that no longer adds that sentence as the eval expects, must be
+    refused. On a scratch clone, hide mode must delete all of `evals/` and the rest of the answer key before the
+    agent looks for it, and must keep a `.git` that holds uncommitted work;
   - `check-triage.sh`: a triage file that classifies the failures must pass; nothing to triage, or a triage file
     that is missing, empty, broken or classifies none of the failures, must fail with its reason;
   - `locator-check.sh` (`tests/locator-check/`), each on a git history of healed tests, a failing run and recorded

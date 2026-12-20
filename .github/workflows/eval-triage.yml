@@ -34,6 +34,10 @@ on:
         description: Give each case the error-context.md files (page snapshot) that test-and-heal gives triage for Playwright. Off measures triage without them.
         type: boolean
         default: true
+      app_logs:
+        description: Give each case that has one its app log (results/app-log.txt) and the prompt line that names it, as test-and-heal gives triage with app_start_command. Off measures triage without them.
+        type: boolean
+        default: true
 
 permissions:
   contents: read
@@ -109,6 +113,7 @@ jobs:
           OPENAI_API_KEY: ${{ inputs.engine == 'opencode' && secrets.OPENAI_API_KEY || '' }}
           REPEATS: ${{ inputs.repeats }}
           SNAPSHOTS: ${{ inputs.snapshots && '--snapshots' || '--no-snapshots' }}
+          APP_LOGS: ${{ inputs.app_logs && '--app-logs' || '--no-app-logs' }}
         run: |
           model="$OPENCODE_MODEL"
           if [ "$ENGINE" = claude ]; then model="$CLAUDE_MODEL"; fi
@@ -116,7 +121,7 @@ jobs:
           # checkout (all of evals/, every other file that gives an answer away, .git) before the first agent starts.
           # The result file is written to evals/triage/results/ after the last agent finished.
           python3 evals/triage/run-eval.py --hide-answers --engine "$ENGINE" ${model:+--model "$model"} \
-            --repeats "$REPEATS" "$SNAPSHOTS" --jobs 4 --work-dir "$RUNNER_TEMP/triage-eval"
+            --repeats "$REPEATS" "$SNAPSHOTS" "$APP_LOGS" --jobs 4 --work-dir "$RUNNER_TEMP/triage-eval"
 
       - name: Upload the result file
         if: always()

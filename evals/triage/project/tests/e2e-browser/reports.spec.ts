@@ -16,3 +16,10 @@ test('exports amounts with two decimals', async ({ page }) => {
   expect(rows[0]).toBe('id,date,amount');
   expect(rows[3]).toBe('103,2026-01-31,12.50');
 });
+
+test('exports the report as PDF', async ({ page }) => {
+  await page.goto('/reports');
+  const download = page.waitForEvent('download');
+  await page.getByRole('button', { name: 'Export PDF' }).click();
+  expect((await download).suggestedFilename()).toBe('report.pdf');
+});

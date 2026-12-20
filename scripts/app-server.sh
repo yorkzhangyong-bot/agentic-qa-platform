@@ -22,10 +22,17 @@
 #   APP_READY_TIMEOUT   seconds to wait for it (default 120)
 #   APP_SERVER_DIR      folder for the pid, URL and log files (default $RUNNER_TEMP/app-server, else /tmp/app-server;
 #                       outside the workspace, so the agents don't work on them)
+#   APP_SERVER_CLOCK    1: keep the clock file and the ready mark (below) for scripts/app-log.sh; test-and-heal.yml's
+#                       test job sets it with triage_app_logs. Otherwise neither is written and no loop runs (start)
 #
 # The app's output goes to $APP_SERVER_DIR/app.log. Its last lines are printed when the start fails and when the app
 # is stopped: in GitHub Actions that is the step's log, where the APP_ENV values are masked. The file is never
-# uploaded. The command itself is printed, so it must not contain secrets; use APP_ENV for them.
+# uploaded; with triage_app_logs, scripts/app-log.sh keeps a redacted excerpt of it for the triage agent. For that
+# excerpt, with APP_SERVER_CLOCK=1, the start also notes when each part of the log was written, without touching the
+# app's output: while the app runs, a background loop appends "<seconds since the epoch> <log size in bytes>" to
+# $APP_SERVER_DIR/clock whenever the log has grown (every half second at most), and $APP_SERVER_DIR/ready holds the
+# same pair from the moment the app answered, which ends its start-up. Both are deleted with the log.
+# The command itself is printed, so it must not contain secrets; use APP_ENV for them.
 # Exit code: 0; 1 when the app didn't start, or still answers after stop; 2 for a usage error.
 set -euo pipefail
 
@@ -43,6 +50,9 @@ dir="${APP_SERVER_DIR:-${RUNNER_TEMP:-${TMPDIR:-/tmp}}/app-server}"
 pid_file="$dir/pid"
 url_file="$dir/url"
 log="$dir/app.log"
+clock="$dir/clock"
+ready_file="$dir/ready"
+tick_file="$dir/tick"   # the pid of the loop that writes the clock file
 status=000
 
 probe() {  # probe URL: sets status to the HTTP status the URL answers with, or 000 when nothing answers there
@@ -81,8 +91,29 @@ print_log() {
   fi
 }
 
-cleanup() {
-  rm -f "$pid_file" "$url_file" "$log"
+now() {  # now: seconds since the epoch, to the microsecond where bash has EPOCHREALTIME (5.0 and later)
+  local t="${EPOCHREALTIME:-}"
+  if [ -n "$t" ]; then printf '%s\n' "${t/,/.}"; else date +%s; fi
+}
+
+tick() {  # tick PID: while the app runs, note in the clock file when its log grew, for scripts/app-log.sh
+  local size last=""
+  while size="$(wc -c < "$log" 2> /dev/null)"; do   # ends when the log is gone
+    size="${size//[!0-9]/}"
+    if [ "$size" != "$last" ]; then
+      printf '%s %s\n' "$(now)" "$size" >> "$clock" 2> /dev/null || return 0
+      last="$size"
+    fi
+    alive "$1" || return 0   # checked after the sample, so the app's last output is dated too
+    sleep 0.5
+  done
+}
+
+cleanup() {  # once the app is gone: let the clock loop end (it does within a second), then delete the files
+  local tick_pid
+  tick_pid="$(cat "$tick_file" 2> /dev/null || true)"
+  if [ -n "$tick_pid" ]; then wait_gone "$tick_pid" 30 || true; fi
+  rm -f "$pid_file" "$url_file" "$log" "$clock" "$ready_file" "$tick_file"
 }
 
 stop_app() {  # stop_app PID: SIGTERM to the app's process group, SIGKILL when it ignores that for 10 s
@@ -115,17 +146,27 @@ start() {
   fi
   mkdir -p "$dir"
   : > "$log"
+  rm -f "$clock" "$ready_file" "$tick_file"
   printf '%s\n' "$url" > "$url_file"
   echo "app-server: starting the app: $cmd"
   # Job control: the command gets a process group of its own, so stop can signal the app and everything it spawned
-  # at once, and the step's shell can exit without it.
+  # at once, and the step's shell can exit without it. The clock loop (APP_SERVER_CLOCK=1) gets one of its own too,
+  # outside the app's: it only reads the log's size, and ends by itself once the app is gone.
   set -m
   bash -c "$cmd" > "$log" 2>&1 < /dev/null &
   pid=$!
+  if [ "${APP_SERVER_CLOCK:-}" = 1 ]; then
+    : > "$clock"
+    tick "$pid" > /dev/null 2>&1 < /dev/null &
+    printf '%s\n' "$!" > "$tick_file"
+  fi
   set +m
   printf '%s\n' "$pid" > "$pid_file"
   while :; do
     if ready "$url"; then
+      if [ "${APP_SERVER_CLOCK:-}" = 1 ]; then   # where the start-up ends, for app-log.sh
+        printf '%s %s\n' "$(now)" "$(wc -c < "$log" | tr -dc 0-9)" > "$ready_file"
+      fi
       echo "app-server: $url answers (HTTP $status) after ${waited}s; the app runs as process group $pid."
       return 0
     fi

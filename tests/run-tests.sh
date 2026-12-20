@@ -176,9 +176,28 @@
 #                    the URL, or when the app is already running; stop ends the app's whole process group, waits
 #                    until the URL no longer answers, prints the end of the log and deletes it, does nothing without
 #                    an app, and fails when something still answers afterwards. APP_ENV reaches the app through
-#                    load-app-env.sh --, APP_ENV itself doesn't. Usage errors. And a guard on the workflows: no agent
-#                    step runs while an app started with APP_ENV is up, every start runs only with app_start_command
-#                    and has a stop that runs after a failure too. Skipped on Windows (needs process groups and curl).
+#                    load-app-env.sh --, APP_ENV itself doesn't. Usage errors. The start keeps a clock file (the log's
+#                    size with the time, each time it grew) and the ready mark, the stop ends the clock's loop and
+#                    deletes both (only with APP_SERVER_CLOCK=1; without it neither is written), and app-log.sh reads
+#                    the running app's start-up and requests with their times. And
+#                    a guard on the workflows: no agent step runs while an app started with APP_ENV is up, every start
+#                    runs only with app_start_command and has a stop that runs after a failure too. Skipped on Windows
+#                    (needs process groups and curl).
+#   app-log.sh       tests/app-log/redaction.log, with redaction.env as APP_ENV, must come out line by line as
+#                    redaction.expected, with no APP_ENV value of 4 characters or more left, in any of the encodings
+#                    apps print (JSON escapes, URL-encoding in either case, entities, base64 at any offset) or inside
+#                    another secret; an unfinished last line and a line over 64 KB never go in, and long lines take
+#                    linear time. The excerpt keeps the
+#                    start-up and the failing tests' times (Playwright: each failed attempt's, from its
+#                    error-context.md and the test's time; Cypress: a failing suite's; Selenium: the whole run, saying
+#                    why), the problems with their stack traces, the first and last lines within its limits, no ANSI
+#                    colours or progress redraws, a long line cut after the redaction; nothing without a log, no older
+#                    excerpt left, and an app that printed nothing says so. The workflow: triage_app_logs is an
+#                    optional boolean, false by default; only the test job runs app-log.sh, right after a failed test
+#                    run with triage_app_logs and app_start_command, before the stop, never failing the job, and only
+#                    its start keeps the clock, with triage_app_logs; the triage step's run block, replayed, names the
+#                    file in the prompt only then and with a file that isn't empty; triage.md and AGENT-RULES.md never
+#                    mention it.
 #   evals/triage/run-eval.py  --check accepts evals/triage/cases.jsonl and lists what hide mode deletes; it rejects
 #                    a bad label and a workspace file that gives an answer away. Runs with a stub engine (every
 #                    failure SELECTOR_DRIFT, 3 cases x 2 runs) must report the expected scores, the CI prompt, the
@@ -191,7 +210,9 @@
 #                    report for the file (a one-line error with one is still completed), an attempt without an
 #                    "Error Context:" line gets one, and a malformed snapshot or path is refused. --no-snapshots
 #                    writes no such file, with the same report, and its
-#                    result file says so. Hide mode (CI set) runs on a scratch clone: it must delete all of
+#                    result file says so. A case's app log reaches its workspace (results/app-log.txt) with the
+#                    triage step's APP_LOG_PROMPT in its prompt, only with --app-logs; a leaky app log, and a triage
+#                    step that no longer adds APP_LOG_PROMPT, are refused. Hide mode (CI set) runs on a scratch clone: it must delete all of
 #                    evals/ and the rest of the answer key, .git included, before the stub agent looks for it, report
 #                    that agent's run as invalid and unscored, and refuse to delete a .git with uncommitted work. No
 #                    model API is called.
@@ -3289,7 +3310,8 @@ else
     while [ "$1" != -- ]; do vars+=("$1"); shift; done
     shift
     set +e
-    env -u APP_START_COMMAND -u APP_READY_URL -u APP_READY_TIMEOUT -u APP_ENV APP_SERVER_DIR="$app_dir" "${vars[@]}" \
+    env -u APP_START_COMMAND -u APP_READY_URL -u APP_READY_TIMEOUT -u APP_ENV -u APP_SERVER_CLOCK APP_SERVER_DIR="$app_dir" \
+      "${vars[@]}" \
       bash "$root/scripts/app-server.sh" "$@" > "$app_out" 2>&1
     code=$?
     set -e
@@ -3314,7 +3336,7 @@ else
   # start waits for the app and leaves it running, with the process it spawned; stop ends both and cleans up.
   port="$(free_port)"
   url="http://127.0.0.1:$port/"
-  app_server APP_START_COMMAND="$stub $port --child" APP_READY_URL="$url" APP_READY_TIMEOUT=20 -- start
+  app_server APP_START_COMMAND="$stub $port --child" APP_READY_URL="$url" APP_READY_TIMEOUT=20 APP_SERVER_CLOCK=1 -- start
   app_check start-answers 0 "+answers (HTTP 200)" "+process group" "+starting the app: $stub" "-last lines"
   app_pid="$(cat "$app_dir/pid" 2> /dev/null || true)"
   child_pid="$(sed -n 's/^child //p' "$app_dir/app.log" 2> /dev/null || true)"
@@ -3324,15 +3346,65 @@ else
   else
     bad "start-leaves-the-app-running" "app '$app_pid' alive: $(yes_no kill -0 "$app_pid"), child '$child_pid' alive: $(yes_no kill -0 "$child_pid"), answers: $(yes_no answers "$port")"
   fi
+  # For app-log.sh, with APP_SERVER_CLOCK=1: the ready mark (time and log size when the app answered) and the clock,
+  # which a loop of its own appends to whenever the log grew: after two requests, its last size is the log's.
+  tick_pid="$(cat "$app_dir/tick" 2> /dev/null || true)"
+  answers "$port" || true
+  answers "$port" || true
+  for _ in $(seq 1 30); do
+    [ "$(tail -n 1 "$app_dir/clock" 2> /dev/null | cut -d ' ' -f 2)" = "$(wc -c < "$app_dir/app.log" | tr -dc 0-9)" ] && break
+    sleep 0.1
+  done
+  if python3 - "$app_dir" > "$work/app-clock.log" 2>&1 <<'PY'
+import sys
+from pathlib import Path
+
+folder = Path(sys.argv[1])
+problems = []
+log = (folder / "app.log").read_bytes()
+pairs = [line.split() for line in (folder / "clock").read_text().splitlines()]
+if not pairs or any(len(p) != 2 or not p[1].isdigit() or float(p[0]) < 1.7e9 for p in pairs):
+    problems.append(f"the clock must hold '<seconds since the epoch> <log size>' lines: {pairs}")
+else:
+    sizes = [int(p[1]) for p in pairs]
+    times = [float(p[0]) for p in pairs]
+    if sizes != sorted(set(sizes)) or times != sorted(times):
+        problems.append(f"the clock must note each size once, as the log grew: {pairs}")
+    if sizes[-1] != len(log):
+        problems.append(f"the clock's last size {sizes[-1]} isn't the log's {len(log)} after it grew")
+ready = (folder / "ready").read_text().split()
+# Up to the mark: the start-up and the one request that found the app ready; the two requests after it come later.
+if (len(ready) != 2 or not ready[1].isdigit() or not 0 < int(ready[1]) < len(log)
+        or log[:int(ready[1])].count(b"request") > 1 or log[int(ready[1]):].count(b"request") < 2):
+    problems.append(f"the ready mark must be the time and the log's size when the app answered: {ready}, log {log!r}")
+print("\n".join(problems))
+sys.exit(1 if problems else 0)
+PY
+  then
+    ok "start-keeps-a-clock-and-the-ready-mark"
+  else
+    bad "start-keeps-a-clock-and-the-ready-mark" "$(cat "$work/app-clock.log")"
+  fi
+  # app-log.sh on the running stub app: its start-up, then its requests, each with its time from the clock.
+  set +e
+  (cd "$work" && env -u APP_ENV -u REPORT_GLOB -u ERROR_CONTEXT_GLOB APP_SERVER_DIR="$app_dir" FRAMEWORK=playwright \
+    APP_LOG_OUT="$work/stub-app-log.txt" bash "$root/scripts/app-log.sh" > "$work/stub-app-log.out" 2>&1)
+  code=$?
+  set -e
+  check_texts app-log-reads-the-running-app "$work/stub-app-log.txt" "+## Start-up: before the app answered" \
+    "+] stub app starting (pid" "+] listening on $port" "+## During the test run" \
+    "+no failing test was found in the test reports" '+] request "GET / HTTP/1.1" 200' "-[--:--:--.-] stub" \
+    "-[--:--:--.-] listening" "-[--:--:--.-] request"
   app_server APP_START_COMMAND="$stub $port" APP_READY_URL="$url" -- start
   app_check start-twice-is-refused 1 "+already running" "-starting the app"
   app_server -- stop
   app_check stop-stops-the-app 0 "+stopped the app" "+last lines of the app's output" "+listening on $port" "-::error::" "-::warning::"
   if ! kill -0 "$app_pid" 2> /dev/null && ! kill -0 "$child_pid" 2> /dev/null && ! answers "$port" \
-     && [ ! -e "$app_dir/pid" ] && [ ! -e "$app_dir/app.log" ]; then
+     && [ ! -e "$app_dir/pid" ] && [ ! -e "$app_dir/app.log" ] && [ ! -e "$app_dir/clock" ] \
+     && [ ! -e "$app_dir/ready" ] && [ ! -e "$app_dir/tick" ] && [ -n "$tick_pid" ] && ! kill -0 "$tick_pid" 2> /dev/null; then
     ok "stop-ends-the-process-group-and-removes-the-log"
   else
-    bad "stop-ends-the-process-group-and-removes-the-log" "app alive: $(yes_no kill -0 "$app_pid"), child alive: $(yes_no kill -0 "$child_pid"), answers: $(yes_no answers "$port"), left: $(left)"
+    bad "stop-ends-the-process-group-and-removes-the-log" "app alive: $(yes_no kill -0 "$app_pid"), child alive: $(yes_no kill -0 "$child_pid"), clock loop '$tick_pid' alive: $(yes_no kill -0 "$tick_pid"), answers: $(yes_no answers "$port"), left: $(left)"
   fi
   app_server -- stop
   app_check stop-without-an-app 0 "+no app to stop"
@@ -3341,6 +3413,12 @@ else
   url="http://127.0.0.1:$port/"
   app_server APP_START_COMMAND="$stub $port --status 401" APP_READY_URL="$url" -- start
   app_check ready-on-401 0 "+answers (HTTP 401)"
+  # Without APP_SERVER_CLOCK (every start but the test job's with triage_app_logs): no clock, no ready mark, no loop.
+  if [ -e "$app_dir/app.log" ] && [ ! -e "$app_dir/clock" ] && [ ! -e "$app_dir/ready" ] && [ ! -e "$app_dir/tick" ]; then
+    ok "start-keeps-no-clock-by-default"
+  else
+    bad "start-keeps-no-clock-by-default" "left: $(left)"
+  fi
   app_server -- stop
   app_check stop-after-401 0 "+stopped the app"
   port="$(free_port)"
@@ -3348,7 +3426,8 @@ else
   app_server APP_START_COMMAND="$stub $port --status 404" APP_READY_URL="$url" APP_READY_TIMEOUT=2 -- start
   app_check not-ready-on-404 1 "+did not answer within 2s" "+last HTTP status: 404" "+last lines of the app's output" \
     "+listening on $port"
-  if ! answers "$port" && [ ! -e "$app_dir/pid" ] && [ ! -e "$app_dir/app.log" ]; then
+  if ! answers "$port" && [ ! -e "$app_dir/pid" ] && [ ! -e "$app_dir/app.log" ] && [ ! -e "$app_dir/clock" ] \
+     && [ ! -e "$app_dir/tick" ]; then
     ok "a-failed-start-stops-the-app"
   else
     bad "a-failed-start-stops-the-app" "answers: $(yes_no answers "$port"), left: $(left)"
@@ -3480,6 +3559,288 @@ then
 else
   bad "no-agent-step-while-the-app-has-app-env" "$(cat "$work/app-server-guard.log")"
 fi
+
+echo
+echo "app-log.sh (the app's own output for triage, redacted)"
+# A scratch app-server folder and workspace per test: app.log, clock and ready as app-server.sh writes them, the test
+# reports and Playwright's error-context.md files with the times their attempts ended.
+al="$work/app-log"
+t0=1767225600   # 2026-01-01T00:00:00Z
+al_reset() {  # al_reset: an empty app-server folder and workspace
+  rm -rf "$al"
+  mkdir -p "$al/srv" "$al/ws/results"
+}
+al_log() {  # al_log <first second> <line>...: the app's output, one line per second from <first second> on, with its clock
+  local second="$1" line
+  shift
+  for line in "$@"; do
+    printf '%s\n' "$line" >> "$al/srv/app.log"
+    printf '%s.000000 %s\n' "$((t0 + second))" "$(wc -c < "$al/srv/app.log" | tr -dc 0-9)" >> "$al/srv/clock"
+    second=$((second + 1))
+  done
+}
+al_ready() {  # al_ready <second>: the app answered then, after everything logged so far
+  printf '%s.000000 %s\n' "$((t0 + $1))" "$(wc -c < "$al/srv/app.log" 2> /dev/null | tr -dc 0-9 || echo 0)" > "$al/srv/ready"
+}
+al_run() {  # al_run [VAR=value]...: app-log.sh in the workspace; sets $code, output in $al/out
+  set +e
+  (cd "$al/ws" && env -u APP_ENV -u FRAMEWORK -u REPORT_GLOB -u ERROR_CONTEXT_GLOB -u APP_LOG_OUT \
+    APP_SERVER_DIR="$al/srv" "$@" bash "$root/scripts/app-log.sh" > "$al/out" 2>&1)
+  code=$?
+  set -e
+  cat "$al/out" "$al/ws/results/app-log.txt" > "$al/transcript" 2> /dev/null || true
+}
+# Redaction, rule by rule (tests/app-log/redaction.log with redaction.env as APP_ENV): every line must come out as
+# redaction.expected has it, and no APP_ENV value of 4 characters or more may be left anywhere in the excerpt.
+al_reset
+grep -v '^#' "$root/tests/app-log/redaction.log" > "$al/srv/app.log"
+al_run APP_ENV="$(cat "$root/tests/app-log/redaction.env")"
+sed -n 's/^\[--:--:--\.-\] //p' "$al/ws/results/app-log.txt" > "$al/redacted" 2> /dev/null || true
+problems=""
+if ! diff -u "$root/tests/app-log/redaction.expected" "$al/redacted" > "$al/redaction.diff"; then
+  problems+="the redacted lines differ from tests/app-log/redaction.expected:"$'\n'"$(cat "$al/redaction.diff")"$'\n'
+fi
+while IFS= read -r value; do
+  value="${value#*=}"
+  for form in "$value" "$(printf '%s' "$value" | sed 's/[[:space:]]*$//')"; do
+    if [ "${#form}" -ge 4 ] && grep -qF -- "$form" "$al/ws/results/app-log.txt"; then problems+="left in: $form"$'\n'; fi
+  done
+done < <(grep -v '^[[:space:]]*#' "$root/tests/app-log/redaction.env")
+if [ "$code" -eq 0 ] && [ -z "$problems" ] && grep -qF "value(s) redacted" "$al/out" && ! grep -qF "fixture" "$al/out"; then
+  ok "app-log-redaction"
+else
+  bad "app-log-redaction" "exit $code"$'\n'"$problems$(cat "$al/out")"
+fi
+# Playwright: the start-up, then only the lines from each failed attempt's time, which ends when its error-context.md
+# was written and lasts the test's time divided by its attempts, 2 s either side. Here 8 s over two attempts that ended
+# at 30 s and 40 s: 24-32 s and 34-42 s. The rest is marked as left out.
+al_reset
+al_log 0 "Starting shop on :4200" "WARNING mailer: SMTP_HOST is not set; emails are disabled"
+al_ready 2
+for n in $(seq 10 60); do al_log "$n" "GET /api/items $n 200"; done
+mkdir -p "$al/ws/test-results/checkout-pays-chromium" "$al/ws/test-results/checkout-pays-chromium-retry1"
+touch -d "@$((t0 + 30))" "$al/ws/test-results/checkout-pays-chromium/error-context.md"
+touch -d "@$((t0 + 40))" "$al/ws/test-results/checkout-pays-chromium-retry1/error-context.md"
+cat > "$al/ws/results/junit.xml" <<'XML'
+<?xml version="1.0" encoding="UTF-8"?>
+<testsuites><testsuite name="checkout.spec.ts" timestamp="2026-01-01T00:00:00.000Z" time="9.5">
+<testcase name="Checkout › pays" classname="checkout.spec.ts" time="8"><failure message="pays">Error: boom
+Error Context: ../test-results/checkout-pays-chromium/error-context.md
+Retry #1
+Error Context: ../test-results/checkout-pays-chromium-retry1/error-context.md</failure></testcase>
+<testcase name="Checkout › lists the cart" classname="checkout.spec.ts" time="1.5"/>
+</testsuite></testsuites>
+XML
+al_run FRAMEWORK=playwright REPORT_GLOB='results/*.xml' ERROR_CONTEXT_GLOB='test-results/**/error-context.md'
+check_texts app-log-playwright-attempts "$al/transcript" \
+  "+## Start-up: before the app answered at its ready URL (2026-01-01, UTC)" "+[00:00:00.0] Starting shop on :4200" \
+  "+[00:00:01.0] WARNING mailer: SMTP_HOST is not set" "+## While the failing tests ran (2026-01-01, UTC)" \
+  "+- 00:00:24.0 to 00:00:32.0  checkout.spec.ts › Checkout › pays (attempt 1)" \
+  "+- 00:00:34.0 to 00:00:42.0  checkout.spec.ts › Checkout › pays (attempt 2)" \
+  "+[… 14 lines from other times left out …]" "+[00:00:24.0] GET /api/items 24 200" \
+  "+[00:00:32.0] GET /api/items 32 200" "+[… 1 line from other times left out …]" \
+  "+[00:00:34.0] GET /api/items 34 200" "+[00:00:42.0] GET /api/items 42 200" \
+  "+[… 18 lines from other times left out …]" "-GET /api/items 23 200" "-GET /api/items 33 200" \
+  "-GET /api/items 43 200" "-lists the cart" "+18 of the 18 line(s) from the time of 1 of 1 failing test(s)"
+# Cypress: a failing test's suite, from its timestamp (UTC, without a zone, as mocha-junit-reporter writes it) for
+# its time. Selenium: no times in the report, so everything after the start-up, and the excerpt says why.
+al_reset
+al_log 0 "booting"
+al_ready 1
+for n in $(seq 10 40); do al_log "$n" "GET /api/items $n 200"; done
+cat > "$al/ws/results/login.xml" <<'XML'
+<?xml version="1.0" encoding="UTF-8"?>
+<testsuites name="Mocha Tests"><testsuite name="Login" timestamp="2026-01-01T00:00:20" tests="1" time="5.0" failures="1">
+<testcase name="Login logs in" classname="logs in" time="4.1"><failure message="x">AssertionError: x</failure></testcase>
+</testsuite></testsuites>
+XML
+al_run FRAMEWORK=cypress REPORT_GLOB='results/*.xml'
+check_texts app-log-cypress-suite "$al/transcript" "+- 00:00:18.0 to 00:00:27.0  logs in › Login logs in (its suite)" \
+  "+[00:00:18.0] GET /api/items 18 200" "+[00:00:27.0] GET /api/items 27 200" "-GET /api/items 17 200" \
+  "-GET /api/items 28 200" "+[… 8 lines from other times left out …]" "+[… 13 lines from other times left out …]"
+cp "$root/tests/parse-report/surefire.xml" "$al/ws/results/login.xml"
+al_run FRAMEWORK=selenium REPORT_GLOB='results/*.xml'
+check_texts app-log-selenium-no-times "$al/transcript" "+## During the test run (2026-01-01, UTC)" \
+  "+as the test reports don't say when the failing tests ran:" "+[00:00:10.0] GET /api/items 10 200" \
+  "+[00:00:40.0] GET /api/items 40 200" "-## While the failing tests ran" "-left out"
+# Limits: a long run keeps the lines that report a problem with the stack trace under them, then the latest lines,
+# within 32 KB; a long start-up its problems, its first 20 lines and its last ones, within 8 KB; a line keeps 1000
+# characters, cut after the redaction. ANSI colours go, and a progress bar redrawn with \r shows its last state.
+al_reset
+for n in $(seq 1 400); do printf 'startup line %s.\n' "$n"; done > "$al/srv/app.log"
+printf 'WARNING renderer: PDF_RENDERER_URL is not set\n' >> "$al/srv/app.log"
+for n in $(seq 401 450); do printf 'startup line %s.\n' "$n"; done >> "$al/srv/app.log"
+al_ready 0
+{
+  for n in $(seq 1 3000); do printf 'GET /api/items?page=%s HTTP/1.1 200 OK in 12ms for a test that passed\n' "$n"; done
+  printf 'POST /api/orders HTTP/1.1" 500 Internal Server Error\nTraceback (most recent call last):\n'
+  printf '  File "/srv/shop/pricing.py", line 41, in order_total\nAttributeError: no attribute fee\n'
+  for n in $(seq 3001 6000); do printf 'GET /api/items?page=%s HTTP/1.1 200 OK in 12ms for a test that passed\n' "$n"; done
+  printf '\033[32mINFO\033[0m coloured line\nprogress 10%%\rprogress 50%%\rprogress 100%% done\n'
+  printf 'long %s%s%s end\n' "$(printf 'x%.0s' $(seq 1 990))" "fixture-long-secret-0042" "$(printf 'y%.0s' $(seq 1 2000))"
+  printf 'the last line\n'
+} >> "$al/srv/app.log"
+al_run APP_ENV='LONG_SECRET=fixture-long-secret-0042'
+size="$(wc -c < "$al/ws/results/app-log.txt" | tr -dc 0-9)"
+check_texts app-log-limits "$al/transcript" "+] startup line 1." "+] startup line 20." "-] startup line 21." \
+  "+] WARNING renderer: PDF_RENDERER_URL is not set" "+] startup line 450." "+left out to keep this short …]" \
+  '+] POST /api/orders HTTP/1.1" 500 Internal Server Error' "+] Traceback (most recent call last):" \
+  '+]   File "/srv/shop/pricing.py", line 41, in order_total' "+] AttributeError: no attribute fee" \
+  "+] INFO coloured line" "-[32m" "+] progress 100% done" "-progress 50%" "+] the last line" \
+  "+more characters]" "-fixture-long" "-fixture-lo"
+if [ "$size" -lt 45000 ]; then ok "app-log-size-cap"; else bad "app-log-size-cap" "results/app-log.txt has $size bytes"; fi
+# An unfinished last line (the app is still writing it) never goes in: it could hold a secret's start without its
+# end. The rules take linear time: a 60 KB word, or 60 KB of "a.", take well under a second each; a line over 64 KB
+# is left out whole.
+al_reset
+{
+  printf 'first line\n'
+  python3 -c 'import sys; sys.stdout.write("x" + "a1" * 30000 + "\n" + "a." * 30000 + "\n" + "z" * 70000 + "\n")'
+  printf 'key SuperSecretV'
+} > "$al/srv/app.log"
+started=$SECONDS
+al_run
+check_texts app-log-unfinished-and-long-lines "$al/transcript" "+] first line" "+more characters]" \
+  "+[… a line of 70000 bytes left out …]" "-SuperSecret" "-zzzzzzzzzz"
+if [ $((SECONDS - started)) -lt 20 ]; then
+  ok "app-log-rules-take-linear-time"
+else
+  bad "app-log-rules-take-linear-time" "app-log.sh took $((SECONDS - started))s on three long lines"
+fi
+# No log (app-server.sh didn't run in this job): nothing is written, and an older excerpt doesn't stay. An app that
+# printed nothing gets an excerpt that says so.
+al_reset
+echo "old excerpt" > "$al/ws/results/app-log.txt"
+al_run
+if [ "$code" -eq 0 ] && grep -qF "no app log in" "$al/out" && [ ! -e "$al/ws/results/app-log.txt" ]; then
+  ok "app-log-without-a-log"
+else
+  bad "app-log-without-a-log" "exit $code, left: $(ls "$al/ws/results")"$'\n'"$(cat "$al/out")"
+fi
+: > "$al/srv/app.log"
+al_ready 0
+al_run
+check_texts app-log-empty "$al/transcript" "+The app printed nothing before it answered." "+The app printed nothing."
+# The workflows: only the test job keeps the app's output, after a failed run with app_start_command, between the
+# test run and the stop, with APP_ENV only to leave its values out; the artifact step after it collects results/. The
+# triage step names the file in its prompt only with app_start_command and when the test job kept it.
+if python3 - "$root/.github/workflows" > "$work/app-log-wiring.log" 2>&1 <<'PY'
+import pathlib
+import sys
+
+import yaml
+
+problems = []
+
+
+def expect(condition, message):
+    if not condition:
+        problems.append(message)
+
+
+folder = pathlib.Path(sys.argv[1])
+users = [f"{path.name} {name}: {step.get('name')}" for path in sorted(folder.glob("*.yml"))
+         for name, job in (yaml.safe_load(path.read_text(encoding="utf-8")).get("jobs") or {}).items()
+         for step in job.get("steps") or [] if "app-log.sh" in str(step.get("run", ""))]
+expect(users == ["test-and-heal.yml test: Keep the app's output for triage (redacted)"],
+       f"only the test job of test-and-heal.yml may run app-log.sh: {users}")
+jobs = yaml.safe_load((folder / "test-and-heal.yml").read_text(encoding="utf-8"))["jobs"]
+steps = jobs["test"]["steps"]
+names = [step.get("name") for step in steps]
+keep = next((step for step in steps if step.get("name") == "Keep the app's output for triage (redacted)"), {})
+order = [names.index(name) if name in names else -1
+         for name in ("Run tests", "Keep the app's output for triage (redacted)", "Stop the app",
+                      "Collect results and reports")]
+expect(-1 not in order and order == sorted(order) and order[1] == order[0] + 1 and order[2] == order[1] + 1,
+       f"the excerpt must be kept right after the test run and right before the stop, before the collection: {order}")
+expect(keep.get("if") == "inputs.triage_app_logs && inputs.app_start_command != '' && steps.run.outcome == 'failure'",
+       f"the excerpt only after a failed run with triage_app_logs and app_start_command: {keep.get('if')}")
+expect(keep.get("continue-on-error") is True and keep.get("timeout-minutes") == 5,
+       "the excerpt is extra: its step must never fail the test job, nor hold it up for more than 5 minutes")
+expect(keep.get("env") == {"APP_ENV": "${{ secrets.APP_ENV }}", "FRAMEWORK": "${{ inputs.framework }}",
+                           "REPORT_GLOB": "${{ needs.config.outputs.report_glob }}",
+                           "ERROR_CONTEXT_GLOB": "${{ needs.config.outputs.error_context_glob }}"},
+       f"the excerpt step's env: {keep.get('env')}")
+expect(keep.get("run", "").strip() == "bash .agentic-qa/scripts/app-log.sh", f"the excerpt step's run: {keep.get('run')}")
+# Without app_start_command the agents' instructions are as before: only the triage step's note names the file.
+root = folder.parent.parent
+named = [path for path in ("agents/common/triage.md", "AGENT-RULES.md")
+         if "app-log" in (root / path).read_text(encoding="utf-8")]
+expect(not named, f"the agents' instructions must not depend on the app's output, only the prompt note: {named}")
+collect = next((step for step in steps if step.get("name") == "Collect results and reports"), {})
+expect("results/**" in collect.get("run", ""), "the test-results artifact must collect results/, the excerpt with it")
+triage = next((step for step in jobs["triage"]["steps"] if step.get("id") == "triage"), {})
+expect(triage.get("env", {}).get("APP_LOG")
+       == "${{ inputs.triage_app_logs && inputs.app_start_command != '' && 'results/app-log.txt' || '' }}",
+       f"the triage step's APP_LOG: {triage.get('env', {}).get('APP_LOG')}")
+# Opt-in: triage_app_logs, an optional boolean, off by default. Only the test job's start keeps the clock, and only
+# with it; and it warns when it is on without app_start_command, where there is nothing to keep.
+workflow = yaml.safe_load((folder / "test-and-heal.yml").read_text(encoding="utf-8"))
+declared = (workflow.get("on") or workflow.get(True))["workflow_call"]["inputs"].get("triage_app_logs") or {}
+expect(declared.get("type") == "boolean" and declared.get("default") is False and not declared.get("required"),
+       f"triage_app_logs must be an optional boolean, false by default: {declared}")
+clocks = [f"{path.name} {name}: {step.get('name')} = {step.get('env', {}).get('APP_SERVER_CLOCK')}"
+          for path in sorted(folder.glob("*.yml"))
+          for name, job in (yaml.safe_load(path.read_text(encoding="utf-8")).get("jobs") or {}).items()
+          for step in job.get("steps") or [] if "APP_SERVER_CLOCK" in str(step.get("env", {}))]
+expect(clocks == ["test-and-heal.yml test: Start the app (with APP_ENV) = ${{ inputs.triage_app_logs && '1' || '' }}"],
+       f"only the test job's start keeps the clock, and only with triage_app_logs: {clocks}")
+warn = next((step for step in steps if step.get("name") == "Check triage_app_logs"), {})
+expect(warn.get("if") == "inputs.triage_app_logs && inputs.app_start_command == ''" and "::warning::" in warn.get("run", ""),
+       f"triage_app_logs without app_start_command must warn: {warn}")
+expect(triage.get("run", "").splitlines()[0] == 'if [ -n "$APP_LOG" ] && [ -s "$APP_LOG" ]; then PROMPT="$PROMPT $APP_LOG_PROMPT"; fi',
+       "the triage step must add APP_LOG_PROMPT first thing, only when APP_LOG names a file that isn't empty")
+print("\n".join(problems))
+sys.exit(1 if problems else 0)
+PY
+then
+  ok "app-log-wiring"
+else
+  bad "app-log-wiring" "$(cat "$work/app-log-wiring.log")"
+fi
+# The triage step's own run block, replayed with a stand-in run-agent.sh that records its prompt: without
+# app_start_command (APP_LOG empty) the prompt stays as it was, even with a file there; with it, only a file that
+# exists and isn't empty adds APP_LOG_PROMPT.
+python3 - "$root/.github/workflows/test-and-heal.yml" "$al" <<'PY'
+import sys
+from pathlib import Path
+
+import yaml
+
+jobs = yaml.safe_load(open(sys.argv[1], encoding="utf-8"))["jobs"]
+step = next(step for step in jobs["triage"]["steps"] if step.get("id") == "triage")
+out = Path(sys.argv[2])
+(out / "triage-run.sh").write_text(step["run"], encoding="utf-8")
+(out / "prompt.txt").write_text(step["env"]["PROMPT"], encoding="utf-8")
+(out / "app-log-prompt.txt").write_text(step["env"]["APP_LOG_PROMPT"], encoding="utf-8")
+PY
+mkdir -p "$al/platform/scripts"
+cat > "$al/platform/scripts/run-agent.sh" <<'STUB'
+printf '%s' "$PROMPT" > "$PROMPT_OUT"
+mkdir -p results
+echo '{"items": []}' > results/triage.json
+STUB
+replay_ok=1
+replay_log=""
+for scenario in "none:file" "log:none" "log:empty" "log:file"; do
+  rm -rf "$al/rws" && mkdir -p "$al/rws/results"
+  case "${scenario#*:}" in
+    file) echo "[10:00:00.0] the app's output" > "$al/rws/results/app-log.txt" ;;
+    empty) : > "$al/rws/results/app-log.txt" ;;
+  esac
+  app_log=""
+  if [ "${scenario%%:*}" = log ]; then app_log=results/app-log.txt; fi
+  (cd "$al/rws" && env PROMPT="$(cat "$al/prompt.txt")" APP_LOG_PROMPT="$(cat "$al/app-log-prompt.txt")" APP_LOG="$app_log" \
+    PLATFORM_DIR="$al/platform" PROMPT_OUT="$al/rws/prompt.out" GITHUB_OUTPUT="$al/rws/github-output" \
+    bash -e "$al/triage-run.sh" > /dev/null 2>&1) || { replay_ok=0; replay_log+="$scenario: the run block failed"$'\n'; }
+  want="$(cat "$al/prompt.txt")"
+  if [ "$scenario" = "log:file" ]; then want="$want $(cat "$al/app-log-prompt.txt")"; fi
+  if [ "$(cat "$al/rws/prompt.out" 2> /dev/null)" != "$want" ]; then
+    replay_ok=0
+    replay_log+="$scenario: the agent got: $(cat "$al/rws/prompt.out" 2> /dev/null)"$'\n'
+  fi
+done
+if [ "$replay_ok" -eq 1 ]; then ok "app-log-prompt-only-with-the-file"; else bad "app-log-prompt-only-with-the-file" "$replay_log"; fi
 
 echo
 echo "race-free assertions rule (AGENT-RULES.md and the generator and healer prompts)"
@@ -4127,6 +4488,113 @@ if [ "$code" -eq 0 ] && [ "$snap_ok" -eq 1 ]; then
   ok "eval-snapshots-switch"
 else
   bad "eval-snapshots-switch" "$(cat "$work/eval-snapshots.log" "$work"/eval-dry-*.log "$work/eval-off.log" 2> /dev/null | tail -n 30)"
+fi
+# A case's app log ("app_log"): its workspace gets it as results/app-log.txt, and its prompt APP_LOG_PROMPT, as the
+# triage step does with app_start_command when the test job kept the app's output; a case without one gets neither,
+# and --no-app-logs gives no case either. The result file and the report say which. The eval also refuses an app log
+# that gives an answer away, and a test-and-heal.yml whose triage step no longer adds APP_LOG_PROMPT that way.
+python3 - "$work/eval-cases.jsonl" > "$work/eval-applog-cases.jsonl" <<'PY'
+import json
+import sys
+
+cases = [json.loads(line) for line in open(sys.argv[1], encoding="utf-8") if line.strip()]
+env = next(case for case in cases if case["id"] == "env")
+logged = dict(env, id="logged", app_log="# The app's own output\n\n[10:00:00.0] WARNING mailer: SMTP_HOST is not set\n")
+print(json.dumps(logged))
+print(json.dumps(next(case for case in cases if case["id"] == "bug")))
+PY
+applog_ok=1
+for mode in app-logs no-app-logs; do
+  rm -f "$work/eval-applog-args-$mode.txt"
+  (cd "$root" && env -u CI PATH="$eval_bin:$PATH" EVAL_STUB_ARGS="$work/eval-applog-args-$mode.txt" SKIP_MCP_WARMUP=1 \
+    GITHUB_STEP_SUMMARY="$work/eval-applog-summary-$mode.md" python3 evals/triage/run-eval.py --engine claude "--$mode" \
+    --cases "$work/eval-applog-cases.jsonl" --keep --out "$work/eval-applog-results-$mode" \
+    --work-dir "$work/eval-applog-run-$mode" > "$work/eval-applog-$mode.log" 2>&1) || applog_ok=0
+done
+set +e
+python3 - "$work" "$root/.github/workflows/test-and-heal.yml" > "$work/eval-applog.log" 2>&1 <<'PY'
+import json
+import sys
+from pathlib import Path
+
+import yaml
+
+work = Path(sys.argv[1])
+step = next(step for step in yaml.safe_load(open(sys.argv[2], encoding="utf-8"))["jobs"]["triage"]["steps"]
+            if step.get("id") == "triage")
+added = step["env"]["APP_LOG_PROMPT"]
+problems = []
+for mode, with_logs in (("app-logs", True), ("no-app-logs", False)):
+    args = (work / f"eval-applog-args-{mode}.txt").read_text(encoding="utf-8")
+    prompts = [line for line in args.splitlines() if line.startswith("Triage every failure")]
+    named = [line for line in prompts if line.endswith(" " + added)]
+    if len(prompts) != 2 or len(named) != (1 if with_logs else 0):
+        problems.append(f"{mode}: the prompts were {prompts}")
+    for case in ("logged", "bug"):
+        log = work / f"eval-applog-run-{mode}" / "trials" / f"{case}-r1" / "workspace" / "results" / "app-log.txt"
+        want = with_logs and case == "logged"
+        if log.exists() != want or (want and "SMTP_HOST is not set" not in log.read_text(encoding="utf-8")):
+            problems.append(f"{mode}: {case} has {'an' if log.exists() else 'no'} app log")
+    results = sorted((work / f"eval-applog-results-{mode}").glob("*.json"))
+    meta = json.loads(results[0].read_text(encoding="utf-8"))["meta"] if len(results) == 1 else {}
+    if meta.get("app_logs") is not with_logs or meta.get("app_log_cases") != ["logged"] \
+            or results[0].name.endswith("-no-app-logs.json") == with_logs:
+        problems.append(f"{mode}: result files {[path.name for path in results]}, meta {meta.get('app_logs')}, "
+                        f"{meta.get('app_log_cases')}")
+    summary = (work / f"eval-applog-summary-{mode}.md").read_text(encoding="utf-8")
+    if f"app log {'on' if with_logs else 'off'}" not in summary:
+        problems.append(f"{mode}: the report doesn't say the app log was {'on' if with_logs else 'off'}")
+print("\n".join(problems))
+sys.exit(1 if problems else 0)
+PY
+code=$?
+set -e
+if [ "$code" -eq 0 ] && [ "$applog_ok" -eq 1 ]; then
+  ok "eval-app-logs-switch"
+else
+  bad "eval-app-logs-switch" "$(cat "$work/eval-applog.log" "$work"/eval-applog-*.log 2> /dev/null | tail -n 30)"
+fi
+python3 - "$work/eval-applog-cases.jsonl" > "$work/eval-applog-leaky.jsonl" <<'PY'
+import json
+import sys
+
+case = json.loads(open(sys.argv[1], encoding="utf-8").readline())
+case["why"] = "The mailer has no SMTP host in this environment, so nothing can be sent."
+case["app_log"] += f"[10:00:01.0] {case['why']}\n"
+print(json.dumps(case))
+PY
+set +e
+(cd "$root" && python3 evals/triage/run-eval.py --check --cases "$work/eval-applog-leaky.jsonl" > "$work/eval-applog-leaky.log" 2>&1)
+code=$?
+python3 - "$root/evals/triage/run-eval.py" "$root/.github/workflows/test-and-heal.yml" "$work/no-app-log.yml" \
+  > "$work/eval-applog-shape.log" 2>&1 <<'PY'
+import importlib.util
+import sys
+from pathlib import Path
+
+spec = importlib.util.spec_from_file_location("run_eval", sys.argv[1])
+ev = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(ev)
+text = Path(sys.argv[2]).read_text(encoding="utf-8")
+line = '          if [ -n "$APP_LOG" ] && [ -s "$APP_LOG" ]; then PROMPT="$PROMPT $APP_LOG_PROMPT"; fi\n'
+step = ev.triage_step(Path(sys.argv[2]))
+if step["app_log"] != "results/app-log.txt" or not step["app_log_prompt"].startswith("App output: results/app-log.txt"):
+    sys.exit(f"triage_step read {step}")
+Path(sys.argv[3]).write_text(text.replace(line, ""), encoding="utf-8")
+try:
+    ev.triage_step(Path(sys.argv[3]))
+except ev.EvalError as exc:
+    print(exc)
+    sys.exit(0)
+sys.exit("a triage step without the APP_LOG_PROMPT line was accepted")
+PY
+shape=$?
+set -e
+if [ "$code" -eq 1 ] && grep -qF "logged: its app log gives away logged's answer (its why)" "$work/eval-applog-leaky.log" \
+  && [ "$shape" -eq 0 ] && grep -qF "no longer adds APP_LOG_PROMPT" "$work/eval-applog-shape.log"; then
+  ok "eval-app-logs-checked"
+else
+  bad "eval-app-logs-checked" "check exit $code, shape exit $shape"$'\n'"$(cat "$work/eval-applog-leaky.log" "$work/eval-applog-shape.log")"
 fi
 
 # Hide mode, the default when CI is set, on a scratch clone of this repository whose answer key is the stub cases,

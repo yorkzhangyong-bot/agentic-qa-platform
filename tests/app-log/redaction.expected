@@ -1,0 +1,81 @@
+connecting with password [REDACTED] to db
+GET /pay?key=[REDACTED]&page=2 HTTP/1.1
+GET /pay?key=[REDACTED] HTTP/1.1
+{"stripe": "[REDACTED]"}
+b64 [REDACTED] and [REDACTED]
+client secret [REDACTED] trimmed
+short value abc stays
+postgres://app:[REDACTED]@db:5432/shop
+redis://:[REDACTED]@cache:6379/0
+Authorization: [REDACTED]
+> authorization: [REDACTED]
+{"Authorization": "[REDACTED]", "Host": "shop.test"}
+{'cookie': '[REDACTED]', 'accept': '*/*'}
+Set-Cookie: [REDACTED]
+headers map[Authorization:[REDACTED] Accept:[*/*]]
+x-api-key=[REDACTED]&page=1
+X-Api-Key: [REDACTED]
+calling with Bearer [REDACTED] now
+Basic authentication required
+token [REDACTED]
+gh [REDACTED] and gl [REDACTED]
+slack [REDACTED] and aws [REDACTED]
+google [REDACTED]
+stripe [REDACTED] [REDACTED] [REDACTED]
+keys [REDACTED] [REDACTED] [REDACTED]
+hf [REDACTED] sendgrid [REDACTED]
+login password=[REDACTED] user=ada
+{"password": "[REDACTED]", "email": "ada@example.com"}
+{'api_key': '[REDACTED]'}
+PASSWORD: [REDACTED]
+csrf_token=[REDACTED] next=/home
+session_id=[REDACTED]
+secret_key = "[REDACTED]"
+max_tokens=1000 completion_tokens=42 token_count: 7
+token: expired at 10:00
+api_key=OPENAI_API_KEY is not set
+missing secret: STRIPE_SECRET_KEY; payments are disabled
+password_set=true secret=null
+Password reset email sent to ada@example.com
+INFO:     127.0.0.1:51234 - "POST /api/orders HTTP/1.1" 500 Internal Server Error
+ValueError: quantity must be positive (got -1)
+  File "/srv/app/orders.py", line 12, in place
+key=[REDACTED] rest
+[REDACTED]
+[REDACTED]
+[REDACTED]
+[REDACTED]
+after the key
+{"msg":"connect","value":"[REDACTED]"}
+{"k":"[REDACTED]"}
+redirect to [REDACTED]
+{"url":"[REDACTED]"}
+GET /echo?q=[REDACTED]&x=1
+<note>[REDACTED]</note>
+{"auths":{"registry":{"blob":"Ym90Om[REDACTED]"}}}
+{"body":"{\"access_token\":\"[REDACTED]\",\"refresh_token\":\"[REDACTED]\"}"}
+{"req":"{\"password\":\"[REDACTED]\",\"user\":\"ada\"}"}
+{"h":"{\"cookie\":\"[REDACTED]\"}"}
+{"password"=>"[REDACTED]", "name"=>"ada"}
+[password] => [REDACTED]
+Map(1) { 'password' => '[REDACTED]' }
+{'cookie' => '[REDACTED]'}
+Parameters: {"user"=>{"email"=>"ada@example.com", "password"=>"[FILTERED]"}}
+user[password]=[REDACTED]&user[email]=ada%40example.com
+<credentials><password>[REDACTED]</password></credentials>
+exec: pg_dump --password [REDACTED] --host db
+pass=[REDACTED] pw=[REDACTED] auth=[REDACTED] sig=[REDACTED]
+passed=12 author=Ada authority=root
+DefaultEndpointsProtocol=https;AccountName=acct;AccountKey=[REDACTED];EndpointSuffix=core.windows.net
+Basic [REDACTED]
+Cookie: [REDACTED]
+Authorization: [REDACTED]
+token [REDACTED]
+session_id=[REDACTED]
+listening on :[REDACTED]
+Invalid credentials: user not found
+credentials=[REDACTED]
+[REDACTED]
+[REDACTED]
+[REDACTED]
+[REDACTED]
