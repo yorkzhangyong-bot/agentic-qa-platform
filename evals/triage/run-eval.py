@@ -4,7 +4,8 @@
 Each labelled failure in evals/triage/cases.jsonl is replayed through the real triage agent, in a temporary
 workspace built the way the triage job of .github/workflows/test-and-heal.yml sees a failed run:
 
-  <workspace>/                    git repository with the sample app's tests (evals/triage/project/)
+  <workspace>/                    git repository with the sample app's tests (evals/triage/project/), or with the
+                                  tests of the consumer run in evals/triage/projects/<name>/ that the case names
     .agentic-qa/                  this platform: AGENT-RULES.md, agents, frameworks, scripts, settings
     results/junit.xml             a Playwright JUnit report holding the case's one failure
     results/failures.json         written from it by scripts/parse-report.sh, as in CI
@@ -24,8 +25,8 @@ an app log gets the prompt that test-and-heal.yml gives when the test job kept o
 The answer key is kept away from the agent:
 - No file that goes into a workspace may give an answer away (a case's "why", or its test name near a label) or
   mention cases.jsonl or evals/; otherwise the eval doesn't run. --check checks this too.
-- With --hide-answers, the default when CI is set, the cases and the sample project are read into memory; then all
-  of evals/ (the cases, the result files, the docs, the project and this script), the cases file if it is
+- With --hide-answers, the default when CI is set, the cases and the projects are read into memory; then all of
+  evals/ (the cases, the result files, the docs, the projects and this script), the cases file if it is
   elsewhere, every other file in this checkout that gives an answer away, and .git (its history holds them all) are
   deleted before the first agent starts. This is meant for throwaway CI checkouts: except in the checkout of a
   GitHub Actions job, it refuses while .git holds work that is on no remote.
@@ -75,6 +76,9 @@ ROOT = Path(__file__).resolve().parents[2]
 EVALS = ROOT / "evals"
 EVAL_DIR = EVALS / "triage"
 PROJECT = EVAL_DIR / "project"
+# A real consumer run's tests at that run's commit, for a case that names the folder ("project") because the sample
+# project's copies of the same files are from another commit.
+PROJECTS = EVAL_DIR / "projects"
 CASES = EVAL_DIR / "cases.jsonl"
 RESULTS = EVAL_DIR / "results"
 WORKFLOW = ROOT / ".github" / "workflows" / "test-and-heal.yml"
@@ -298,7 +302,11 @@ def load_cases(text):
             errors.append(f"{where}: rerun must be fail or pass")
         if "app_log" in case and (not isinstance(case["app_log"], str) or not case["app_log"].strip()):
             errors.append(f"{where}: app_log, if set, must be the text of results/app-log.txt")
-        errors += [f"{where}: {problem}" for problem in accepted_problems(case)]
+        if "project" in case and (not isinstance(case["project"], str)
+                                  or not re.fullmatch(r"[A-Za-z0-9_-][A-Za-z0-9._-]*", case["project"])
+                                  or not (PROJECTS / case["project"]).is_dir()):
+            errors.append(f"{where}: project, if set, must name a folder in evals/triage/projects/")
+        errors +=[f"{where}: {problem}" for problem in accepted_problems(case)]
         cases.append(case)
     if not cases and not errors:
         errors.append("no cases")
@@ -351,12 +359,18 @@ def find_test(source, name):
     return None
 
 
+def project_dir(case):
+    """The folder a case's workspace gets its tests from: the sample project, or the one in projects/ it names."""
+    return PROJECTS / case["project"] if case.get("project") else PROJECT
+
+
 def fixture_warnings(cases):
     warnings = []
     for case in cases:
-        source = PROJECT / case["file"]
+        source = project_dir(case) / case["file"]
         if not source.is_file():
-            warnings.append(f"{case['id']}: {case['file']} is not in evals/triage/project/; its workspace gets a stub test")
+            warnings.append(f"{case['id']}: {case['file']} is not in {relative(project_dir(case))}/; its workspace gets "
+                            "a stub test")
         elif find_test(source.read_text(encoding="utf-8"), case["name"]) is None:
             warnings.append(f"{case['id']}: {case['file']} has no test titled {case['name']!r}")
     return warnings
@@ -375,9 +389,10 @@ def read_any(path):
 
 
 def workspace_inputs():
-    """This repository's files that go into every workspace: the sample project and the platform parts."""
+    """This repository's files that go into workspaces: the sample project, the projects in projects/, and the platform
+    parts."""
     files = []
-    for source in (PROJECT, *(ROOT / part for part in PLATFORM_PARTS)):
+    for source in (PROJECT, *([PROJECTS] if PROJECTS.is_dir() else []), *(ROOT / part for part in PLATFORM_PARTS)):
         files += sorted(p for p in source.rglob("*") if p.is_file()) if source.is_dir() else [source]
     return files
 
@@ -402,26 +417,27 @@ def giveaways(text, cases):
 
 
 def workspace_leaks(cases):
-    """Errors for the files that go into every workspace and give an answer away, which no deletion can hide, or
-    mention where the answer key lives, which would make every run that reads them invalid."""
+    """Errors for the files that go into workspaces and give an answer away, which no deletion can hide, or mention
+    where the answer key lives, which would make every run that reads them invalid."""
     errors = []
     for path in workspace_inputs():
         text = read_any(path)
-        errors += [f"{relative(path)} gives away {case_id}'s answer ({how}), and it goes into every workspace"
+        where = "its cases' workspaces" if inside(path, PROJECTS) else "every workspace"
+        errors += [f"{relative(path)} gives away {case_id}'s answer ({how}), and it goes into {where}"
                    for case_id, how in giveaways(text, cases)]
         errors += [f"{relative(path)} mentions {name}, so every run that reads it would be invalid"
                    for name, pattern in POINTERS if re.search(pattern, text)]
     return errors
 
 
-def generated_leaks(cases, all_cases, project):
-    """Errors for what a case's workspace gets besides the project and the platform: its report's failure text, its
+def generated_leaks(cases, all_cases, projects):
+    """Errors for what a case's workspace gets besides its project and the platform: its report's failure text, its
     error-context.md files and its app log. They must give no answer away either, and a case they can't be built from
     is an error."""
     errors = []
     for case in cases:
         try:
-            decl, decl_col, error, contexts = failure_inputs(case, project)
+            decl, decl_col, error, contexts = failure_inputs(case, project_files(case, projects))
         except EvalError as exc:
             errors.append(str(exc))
             continue
@@ -434,21 +450,29 @@ def generated_leaks(cases, all_cases, project):
     return errors
 
 
-def load_project():
-    """The sample project's files and modes, read once: --hide-answers deletes evals/, the project included, before
-    the workspaces are built from it."""
-    return {path.relative_to(PROJECT).as_posix(): (path.read_bytes(), path.stat().st_mode & 0o777)
-            for path in sorted(PROJECT.rglob("*")) if path.is_file()}
+def load_projects():
+    """Every project's files and modes, by the name a case gives in "project" ("" for the sample project), read once:
+    --hide-answers deletes evals/, the projects included, before the workspaces are built from them."""
+    folders = {"": PROJECT, **({path.name: path for path in sorted(PROJECTS.iterdir()) if path.is_dir()}
+                               if PROJECTS.is_dir() else {})}
+    return {name: {path.relative_to(folder).as_posix(): (path.read_bytes(), path.stat().st_mode & 0o777)
+                   for path in sorted(folder.rglob("*")) if path.is_file()}
+            for name, folder in folders.items()}
+
+
+def project_files(case, projects):
+    """The files of the project a case's workspace is built from (see project_dir)."""
+    return projects[case.get("project") or ""]
 
 
 def answer_files(cases, cases_file):
-    """What --hide-answers deletes, and why: all of evals/ (the cases, the result files, the docs, the sample project
+    """What --hide-answers deletes, and why: all of evals/ (the cases, the result files, the docs, the projects
     and this script), the cases file if it is elsewhere, every other file in this checkout that gives an answer
     away, and .git, whose history holds them all."""
     found = {}
     if EVALS.is_dir():
-        found[EVALS] = ("the eval: its cases, result files, docs, sample project and this script; the workspaces get "
-                        "the project from memory")
+        found[EVALS] = ("the eval: its cases, result files, docs, projects and this script; the workspaces get "
+                        "the projects from memory")
     if cases_file.is_file() and not inside(cases_file, EVALS):
         found[cases_file.resolve()] = "the cases"
     keep = {path.resolve() for path in workspace_inputs()}
@@ -505,8 +529,8 @@ def unsaved_work():
 
 
 def hide_answers(cases, cases_file):
-    """Delete the answer key (see answer_files) before the first agent starts; the cases and the sample project are
-    in memory by now. Returns the deleted paths as shown, and their listing."""
+    """Delete the answer key (see answer_files) before the first agent starts; the cases and the projects are in
+    memory by now. Returns the deleted paths as shown, and their listing."""
     lost = [] if throwaway_checkout() else unsaved_work()
     if lost:
         raise EvalError(f"--hide-answers would delete .git, which holds {' and '.join(lost)}. It is meant for "
@@ -985,7 +1009,7 @@ def opencode_auth():
     return data / "opencode" / "auth.json"
 
 
-def run_trial(case, repeat, opts, step, work_dir, bin_dir, project, answer_key):
+def run_trial(case, repeat, opts, step, work_dir, bin_dir, projects, answer_key):
     """One run of one case, in its own folder trials/<id>-r<n>/: the agent's workspace, and outside it the run's log
     (agent.log), its temp directory and, for OpenCode, its data directory (sessions, snapshots, logs, long tool
     output). Its result.json, which holds the expected label, is written there only after every agent is done (see
@@ -1005,7 +1029,8 @@ def run_trial(case, repeat, opts, step, work_dir, bin_dir, project, answer_key):
     try:
         with open(run_dir / "agent.log", "w", encoding="utf-8", newline="\n") as log:
             app_log = step["app_log"] if opts.app_logs and case.get("app_log") else None
-            failure = build_workspace(case, ws, project, opts.engine, opts.model, log, opts.snapshots, app_log)
+            failure = build_workspace(case, ws, project_files(case, projects), opts.engine, opts.model, log,
+                                      opts.snapshots, app_log)
             prompt = f"{step['prompt']} {step['app_log_prompt']}" if app_log else step["prompt"]  # as the CI step does
             if opts.dry_run:
                 trial["got"] = "dry-run"
@@ -1294,9 +1319,9 @@ def main():
             errors += [f"--only: no case {name!r}" for name in sorted(unknown)]
             cases = [case for case in cases if case["id"] in wanted]
         errors += workspace_leaks(all_cases)
-        project = load_project()  # now: --hide-answers deletes evals/, the project included, before the workspaces
+        projects = load_projects()  # now: --hide-answers deletes evals/, the projects included, before the workspaces
         if not errors:
-            errors += generated_leaks(all_cases, all_cases, project)
+            errors += generated_leaks(all_cases, all_cases, projects)
         for error in errors:
             say(f"run-eval: {error}", sys.stderr)
         if errors:
@@ -1364,7 +1389,7 @@ def main():
             for repeat in range(1, repeats + 1):
                 if stop.is_set():
                     return
-                finished(run_trial(case, repeat, opts, step, work_dir, bin_dir, project, all_cases))
+                finished(run_trial(case, repeat, opts, step, work_dir, bin_dir, projects, all_cases))
 
         try:
             with concurrent.futures.ThreadPoolExecutor(max_workers=opts.jobs) as pool:
