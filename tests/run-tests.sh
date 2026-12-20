@@ -178,7 +178,8 @@
 #                    an app, and fails when something still answers afterwards. APP_ENV reaches the app through
 #                    load-app-env.sh --, APP_ENV itself doesn't. Usage errors. The start keeps a clock file (the log's
 #                    size with the time, each time it grew) and the ready mark, the stop ends the clock's loop and
-#                    deletes both, and app-log.sh reads the running app's start-up and requests with their times. And
+#                    deletes both (only with APP_SERVER_CLOCK=1; without it neither is written), and app-log.sh reads
+#                    the running app's start-up and requests with their times. And
 #                    a guard on the workflows: no agent step runs while an app started with APP_ENV is up, every start
 #                    runs only with app_start_command and has a stop that runs after a failure too. Skipped on Windows
 #                    (needs process groups and curl).
@@ -191,10 +192,12 @@
 #                    error-context.md and the test's time; Cypress: a failing suite's; Selenium: the whole run, saying
 #                    why), the problems with their stack traces, the first and last lines within its limits, no ANSI
 #                    colours or progress redraws, a long line cut after the redaction; nothing without a log, no older
-#                    excerpt left, and an app that printed nothing says so. The workflow: only the test job runs it,
-#                    right after a failed test run with app_start_command, before the stop, never failing the job; the
-#                    triage step's run block, replayed, names the file in the prompt only with app_start_command and a
-#                    file that isn't empty.
+#                    excerpt left, and an app that printed nothing says so. The workflow: triage_app_logs is an
+#                    optional boolean, false by default; only the test job runs app-log.sh, right after a failed test
+#                    run with triage_app_logs and app_start_command, before the stop, never failing the job, and only
+#                    its start keeps the clock, with triage_app_logs; the triage step's run block, replayed, names the
+#                    file in the prompt only then and with a file that isn't empty; triage.md and AGENT-RULES.md never
+#                    mention it.
 #   evals/triage/run-eval.py  --check accepts evals/triage/cases.jsonl and lists what hide mode deletes; it rejects
 #                    a bad label and a workspace file that gives an answer away. Runs with a stub engine (every
 #                    failure SELECTOR_DRIFT, 3 cases x 2 runs) must report the expected scores, the CI prompt, the
@@ -3307,7 +3310,8 @@ else
     while [ "$1" != -- ]; do vars+=("$1"); shift; done
     shift
     set +e
-    env -u APP_START_COMMAND -u APP_READY_URL -u APP_READY_TIMEOUT -u APP_ENV APP_SERVER_DIR="$app_dir" "${vars[@]}" \
+    env -u APP_START_COMMAND -u APP_READY_URL -u APP_READY_TIMEOUT -u APP_ENV -u APP_SERVER_CLOCK APP_SERVER_DIR="$app_dir" \
+      "${vars[@]}" \
       bash "$root/scripts/app-server.sh" "$@" > "$app_out" 2>&1
     code=$?
     set -e
@@ -3332,7 +3336,7 @@ else
   # start waits for the app and leaves it running, with the process it spawned; stop ends both and cleans up.
   port="$(free_port)"
   url="http://127.0.0.1:$port/"
-  app_server APP_START_COMMAND="$stub $port --child" APP_READY_URL="$url" APP_READY_TIMEOUT=20 -- start
+  app_server APP_START_COMMAND="$stub $port --child" APP_READY_URL="$url" APP_READY_TIMEOUT=20 APP_SERVER_CLOCK=1 -- start
   app_check start-answers 0 "+answers (HTTP 200)" "+process group" "+starting the app: $stub" "-last lines"
   app_pid="$(cat "$app_dir/pid" 2> /dev/null || true)"
   child_pid="$(sed -n 's/^child //p' "$app_dir/app.log" 2> /dev/null || true)"
@@ -3342,8 +3346,8 @@ else
   else
     bad "start-leaves-the-app-running" "app '$app_pid' alive: $(yes_no kill -0 "$app_pid"), child '$child_pid' alive: $(yes_no kill -0 "$child_pid"), answers: $(yes_no answers "$port")"
   fi
-  # For app-log.sh: the ready mark (time and log size when the app answered) and the clock, which a loop of its own
-  # appends to whenever the log grew: after two requests, its last size is the log's.
+  # For app-log.sh, with APP_SERVER_CLOCK=1: the ready mark (time and log size when the app answered) and the clock,
+  # which a loop of its own appends to whenever the log grew: after two requests, its last size is the log's.
   tick_pid="$(cat "$app_dir/tick" 2> /dev/null || true)"
   answers "$port" || true
   answers "$port" || true
@@ -3409,6 +3413,12 @@ PY
   url="http://127.0.0.1:$port/"
   app_server APP_START_COMMAND="$stub $port --status 401" APP_READY_URL="$url" -- start
   app_check ready-on-401 0 "+answers (HTTP 401)"
+  # Without APP_SERVER_CLOCK (every start but the test job's with triage_app_logs): no clock, no ready mark, no loop.
+  if [ -e "$app_dir/app.log" ] && [ ! -e "$app_dir/clock" ] && [ ! -e "$app_dir/ready" ] && [ ! -e "$app_dir/tick" ]; then
+    ok "start-keeps-no-clock-by-default"
+  else
+    bad "start-keeps-no-clock-by-default" "left: $(left)"
+  fi
   app_server -- stop
   app_check stop-after-401 0 "+stopped the app"
   port="$(free_port)"
@@ -3743,8 +3753,8 @@ order = [names.index(name) if name in names else -1
                       "Collect results and reports")]
 expect(-1 not in order and order == sorted(order) and order[1] == order[0] + 1 and order[2] == order[1] + 1,
        f"the excerpt must be kept right after the test run and right before the stop, before the collection: {order}")
-expect(keep.get("if") == "inputs.app_start_command != '' && steps.run.outcome == 'failure'",
-       f"the excerpt only after a failed run with app_start_command: {keep.get('if')}")
+expect(keep.get("if") == "inputs.triage_app_logs && inputs.app_start_command != '' && steps.run.outcome == 'failure'",
+       f"the excerpt only after a failed run with triage_app_logs and app_start_command: {keep.get('if')}")
 expect(keep.get("continue-on-error") is True and keep.get("timeout-minutes") == 5,
        "the excerpt is extra: its step must never fail the test job, nor hold it up for more than 5 minutes")
 expect(keep.get("env") == {"APP_ENV": "${{ secrets.APP_ENV }}", "FRAMEWORK": "${{ inputs.framework }}",
@@ -3760,8 +3770,24 @@ expect(not named, f"the agents' instructions must not depend on the app's output
 collect = next((step for step in steps if step.get("name") == "Collect results and reports"), {})
 expect("results/**" in collect.get("run", ""), "the test-results artifact must collect results/, the excerpt with it")
 triage = next((step for step in jobs["triage"]["steps"] if step.get("id") == "triage"), {})
-expect(triage.get("env", {}).get("APP_LOG") == "${{ inputs.app_start_command != '' && 'results/app-log.txt' || '' }}",
+expect(triage.get("env", {}).get("APP_LOG")
+       == "${{ inputs.triage_app_logs && inputs.app_start_command != '' && 'results/app-log.txt' || '' }}",
        f"the triage step's APP_LOG: {triage.get('env', {}).get('APP_LOG')}")
+# Opt-in: triage_app_logs, an optional boolean, off by default. Only the test job's start keeps the clock, and only
+# with it; and it warns when it is on without app_start_command, where there is nothing to keep.
+workflow = yaml.safe_load((folder / "test-and-heal.yml").read_text(encoding="utf-8"))
+declared = (workflow.get("on") or workflow.get(True))["workflow_call"]["inputs"].get("triage_app_logs") or {}
+expect(declared.get("type") == "boolean" and declared.get("default") is False and not declared.get("required"),
+       f"triage_app_logs must be an optional boolean, false by default: {declared}")
+clocks = [f"{path.name} {name}: {step.get('name')} = {step.get('env', {}).get('APP_SERVER_CLOCK')}"
+          for path in sorted(folder.glob("*.yml"))
+          for name, job in (yaml.safe_load(path.read_text(encoding="utf-8")).get("jobs") or {}).items()
+          for step in job.get("steps") or [] if "APP_SERVER_CLOCK" in str(step.get("env", {}))]
+expect(clocks == ["test-and-heal.yml test: Start the app (with APP_ENV) = ${{ inputs.triage_app_logs && '1' || '' }}"],
+       f"only the test job's start keeps the clock, and only with triage_app_logs: {clocks}")
+warn = next((step for step in steps if step.get("name") == "Check triage_app_logs"), {})
+expect(warn.get("if") == "inputs.triage_app_logs && inputs.app_start_command == ''" and "::warning::" in warn.get("run", ""),
+       f"triage_app_logs without app_start_command must warn: {warn}")
 expect(triage.get("run", "").splitlines()[0] == 'if [ -n "$APP_LOG" ] && [ -s "$APP_LOG" ]; then PROMPT="$PROMPT $APP_LOG_PROMPT"; fi',
        "the triage step must add APP_LOG_PROMPT first thing, only when APP_LOG names a file that isn't empty")
 print("\n".join(problems))

@@ -25,12 +25,13 @@ For every case, and every repeat, `run-eval.py` builds a temporary workspace tha
 | `results/junit.xml`: a Playwright JUnit report holding the case's failure | the `test-results` artifact |
 | `results/failures.json`, written from it by `scripts/parse-report.sh` | the "Parse JUnit report" step |
 | `test-results/<folder>/error-context.md` for each attempt: what Playwright saved, with the page snapshot where the case has one (not with `--no-snapshots`) | the `test-results` artifact |
-| `results/app-log.txt`: the app's own output, for a case that has one (not with `--no-app-logs`) | the `test-results` artifact, where the test job keeps it with `app_start_command` |
+| `results/app-log.txt`: the app's own output, for a case that has one (not with `--no-app-logs`) | the `test-results` artifact, where the test job keeps it with `triage_app_logs` and `app_start_command` |
 | the agent and engine config staged by `scripts/stage-agents.sh` | the "Stage agents" step |
 
 It then runs the agent through `scripts/run-agent.sh`. The triage step's prompt, turn budget (15) and output file are
 read from `test-and-heal.yml` itself, so the eval asks exactly what CI asks. A case with an app log gets the prompt
-plus the step's `APP_LOG_PROMPT`, as the step adds it when the test job kept the app's output. If that step changes
+plus the step's `APP_LOG_PROMPT`, as the step adds it when the test job kept the app's output: the case stands for a
+run with `triage_app_logs`. If that step changes
 shape, the eval fails instead of testing another prompt. The classification in `results/triage.json` is compared with the case's
 label. A case's `expected` and `why` never reach the workspace.
 

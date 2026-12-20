@@ -234,9 +234,10 @@ def triage_step(workflow=WORKFLOW):
     expected_output = values.get("EXPECTED_OUTPUT", "")
     if not expected_output.startswith("results/"):
         raise EvalError(f"{workflow.name}: unexpected EXPECTED_OUTPUT for triage: {expected_output!r}")
-    # The app's output (app_start_command): the step adds APP_LOG_PROMPT to the prompt when the test job kept it.
-    app_log = re.fullmatch(r"\$\{\{ inputs\.app_start_command != '' && '(results/[^']+)' \|\| '' \}\}",
-                           values.get("APP_LOG", ""))
+    # The app's output (triage_app_logs with app_start_command): the step adds APP_LOG_PROMPT to the prompt when the
+    # test job kept it. A case with an app log stands for such a run.
+    app_log = re.fullmatch(r"\$\{\{ inputs\.triage_app_logs && inputs\.app_start_command != '' && '(results/[^']+)' "
+                           r"\|\| '' \}\}", values.get("APP_LOG", ""))
     app_log_prompt = values.get("APP_LOG_PROMPT", "")
     run_block = step_run(lines, end, level)
     if (not app_log or not app_log_prompt or "${{" in app_log_prompt

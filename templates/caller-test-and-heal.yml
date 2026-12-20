@@ -32,6 +32,8 @@ jobs:
       # app_ready_url: http://localhost:4200/
       # app_ready_timeout: 120
       # app_reset_command: npm run db:seed
+      # triage_app_logs: true   # default false: give triage what the started app printed in a failed run,
+      #                         # redacted by patterns that have limits (see the input in the README)
       # engine: opencode    # default claude; opencode needs one of the provider keys below
       # scratch_paths: uploads/   # folders the app writes while the agents work; deleted before the steps with APP_ENV
       # report_defects: false             # default true: a GitHub issue per REAL_BUG failure
