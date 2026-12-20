@@ -201,7 +201,9 @@
 #   evals/triage/run-eval.py  --check accepts evals/triage/cases.jsonl and lists what hide mode deletes; it rejects
 #                    a bad label and a workspace file that gives an answer away. Runs with a stub engine (every
 #                    failure SELECTOR_DRIFT, 3 cases x 2 runs) must report the expected scores, with the accuracy's
-#                    95% range (Wilson's interval) and each case's agreement, the CI prompt, the
+#                    95% range (Wilson's interval), the Accepted count beside it and each case's agreement; --check
+#                    refuses an also_accepted label that isn't safer than the expected one (never SELECTOR_DRIFT) or
+#                    has no reason, and accepts a safer one; the CI prompt, the
 #                    result-file metadata and the engine's full-transcript flags (claude and opencode); a run whose
 #                    log quotes the answer key is invalid; opencode's database is created before the parallel runs;
 #                    and a missing triage.json is explained (startup error, turn limit, timeout, rejected permission,
@@ -4131,6 +4133,50 @@ if [ "$code" -eq 1 ] && grep -qF "expected must be one of" "$work/eval-bad.log";
 else
   bad "eval-rejects-a-bad-label" "exit $code"$'\n'"$(cat "$work/eval-bad.log")"
 fi
+# also_accepted: a label that is right too, only a safer one than the expected label (REAL_BUG, then ENV or FLAKY, then
+# SELECTOR_DRIFT), so never SELECTOR_DRIFT, and with its reason. --check refuses each unsafe or unexplained one, and
+# accepts T25's shape.
+python3 - "$work/eval-unsafe.jsonl" "$work/eval-safe.jsonl" <<'PY'
+import json
+import sys
+
+def case(n, expected, **more):
+    return json.dumps({"id": f"a{n}", "file": "tests/e2e-browser/app.spec.ts", "name": "home page loads",
+                       "error": "page.goto: net::ERR_CONNECTION_REFUSED", "expected": expected,
+                       "why": f"never-shown-to-the-agent {n}", **more})
+
+why = {"also_accepted_why": "the safer label is right too"}
+with open(sys.argv[1], "w", encoding="utf-8") as fh:
+    print(case(1, "REAL_BUG", also_accepted=["SELECTOR_DRIFT"], **why), file=fh)
+    print(case(2, "ENV", also_accepted=["SELECTOR_DRIFT"], **why), file=fh)
+    print(case(3, "FLAKY", also_accepted=["ENV"], **why), file=fh)
+    print(case(4, "REAL_BUG", also_accepted=["ENV"], **why), file=fh)
+    print(case(5, "SELECTOR_DRIFT", also_accepted=["REAL_BUG"]), file=fh)
+    print(case(6, "ENV", also_accepted=["REAL_BUG", "REAL_BUG"], **why), file=fh)
+    print(case(7, "ENV", **why), file=fh)
+with open(sys.argv[2], "w", encoding="utf-8") as fh:
+    print(case(8, "SELECTOR_DRIFT", also_accepted=["REAL_BUG"], **why), file=fh)
+    print(case(9, "ENV", also_accepted=["REAL_BUG"], **why), file=fh)
+PY
+set +e
+(cd "$root" && python3 evals/triage/run-eval.py --check --cases "$work/eval-unsafe.jsonl" > "$work/eval-unsafe.log" 2>&1)
+code=$?
+(cd "$root" && python3 evals/triage/run-eval.py --check --cases "$work/eval-safe.jsonl" > "$work/eval-safe.log" 2>&1)
+safe=$?
+set -e
+if [ "$code" -eq 1 ]; then code=0; else code=99; fi   # refused, with exit 1; check_texts wants 0 when all is as expected
+check_texts eval-refuses-an-unsafe-also-accepted "$work/eval-unsafe.log" \
+  "+line 1 (a1): also_accepted SELECTOR_DRIFT isn't safer than the expected REAL_BUG" \
+  "+line 2 (a2): also_accepted SELECTOR_DRIFT isn't safer than the expected ENV" \
+  "+line 3 (a3): also_accepted ENV isn't safer than the expected FLAKY" \
+  "+line 4 (a4): also_accepted ENV isn't safer than the expected REAL_BUG" \
+  "+line 5 (a5): also_accepted needs also_accepted_why" "+line 6 (a6): also_accepted, if set, must list labels" \
+  "+line 7 (a7): also_accepted_why without also_accepted"
+if [ "$safe" -eq 0 ] && grep -qF "2 with a safer label accepted too" "$work/eval-safe.log"; then
+  ok "eval-accepts-a-safer-also-accepted"
+else
+  bad "eval-accepts-a-safer-also-accepted" "exit $safe"$'\n'"$(cat "$work/eval-safe.log")"
+fi
 # No file that goes into every workspace may give an answer away: here a case's "why" is a line of AGENT-RULES.md.
 python3 - "$root/AGENT-RULES.md" > "$work/eval-leaky.jsonl" <<'PY'
 import json
@@ -4214,6 +4260,7 @@ check_texts eval-run-with-stub-engine "$work/eval-transcript" \
   "+| SELECTOR_DRIFT | 2/2 (100%, 95% range 34–100%) |" "+| bug | shows correct total | REAL_BUG | SELECTOR_DRIFT " \
   "+stub verdict" "+### Per case (3 of 3 unanimous)" "+| drift | SELECTOR_DRIFT | 2/2 | 2/2 | SELECTOR_DRIFT ×2 |" \
   "+| bug | REAL_BUG | 0/2 | 2/2 | SELECTOR_DRIFT ×2 |" "+\"accuracy_range\": [" "+\"per_case\": {" \
+  "+**Accepted** 2/6 (33%, 95% range 10–70%)" "+\"accepted_range\": [" \
   "-| drift | logs in with valid credentials |" "-### Invalid runs" "+\"engine_version\": \"9.9.9 (Claude Code)\"" "+\"model\": \"default\"" \
   "+\"blob\": \"$(git -C "$root" hash-object agents/common/triage.md)\"" "+\"deleted_before_agents\": []" \
   "+Triage every failure in results/failures.json" "+App URL: not provided." "+--max-turns" "+stream-json" \
@@ -4358,8 +4405,29 @@ if ev.ratio(99, 102, with_range=True) != "99/102 (97%, 95% range 92\N{EN DASH}99
     problems.append(f"ratio: {ev.ratio(99, 102, with_range=True)}")
 trials = [{"case": "c", "expected": "ENV", "got": got, "invalid": ""} for got in ("ENV", "ENV", "REAL_BUG", "ENV", "ENV")]
 case = ev.score(trials, 5)["per_case"]["c"]
-if case != {"expected": "ENV", "runs": 5, "correct": 4, "agreement": 4, "answers": {"ENV": 4, "REAL_BUG": 1}}:
+if case != {"expected": "ENV", "also_accepted": [], "runs": 5, "correct": 4, "accepted": 4, "agreement": 4,
+            "answers": {"ENV": 4, "REAL_BUG": 1}}:
     problems.append(f"per_case: {case}")
+# Accepted beside the strict headline: a case whose expected label is SELECTOR_DRIFT and that accepts REAL_BUG.
+trials = [{"case": "t", "test": "x", "repeat": n, "expected": "SELECTOR_DRIFT", "also_accepted": ["REAL_BUG"],
+           "got": got, "reason": "r", "error": "", "invalid": ""} for n, got in enumerate(("SELECTOR_DRIFT", "REAL_BUG",
+                                                                                           "REAL_BUG"), 1)]
+summary = ev.score(trials, 3)
+meta = {"engine": "e", "model": "m", "cases": {"count": 1}, "repeats": 3, "engine_version": "v",
+        "triage_md": {"blob": "0" * 7, "modified": False}, "platform_commit": "0" * 7, "date": "d",
+        "deleted_before_agents": []}
+text = ev.report(meta, summary, trials)
+for want in ("**Accuracy** 1/3 (33%, 95% range 6\N{EN DASH}79%) \N{MIDDLE DOT} **Accepted** 3/3 (100%, 95% range "
+             "44\N{EN DASH}100%)", "| t | SELECTOR_DRIFT | 1/3 | 2/3 | REAL_BUG \N{MULTIPLICATION SIGN}2 (accepted), "
+             "SELECTOR_DRIFT \N{MULTIPLICATION SIGN}1 |"):
+    if want not in text:
+        problems.append(f"the report lacks {want!r}:\n{text}")
+if (summary["correct"], summary["accepted"], summary["accepted_range"]) != (1, 3, [0.4385, 1.0]):
+    problems.append(f"strict and accepted: {summary['correct']}, {summary['accepted']}, {summary['accepted_range']}")
+# also_accepted_why gives an answer away as much as why does.
+leaky = {"id": "k", "name": "n", "why": "w", "also_accepted_why": "the safer label is right too, said in a file"}
+if ev.giveaways("notes: the safer label is right too, said in a file", [leaky]) != [("k", "its why")]:
+    problems.append("a file quoting also_accepted_why isn't a giveaway")
 workflow = yaml.safe_load(open(sys.argv[2], encoding="utf-8"))
 repeats = (workflow.get("on") or workflow.get(True))["workflow_dispatch"]["inputs"]["repeats"]
 if repeats.get("default") != 5:

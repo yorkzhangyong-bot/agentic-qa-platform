@@ -182,6 +182,30 @@ answer away.
 | `why` | why that label is right, for humans only |
 | `rerun` | optional: `fail` (default) or `pass`, what a re-run by the agent shows |
 | `app_log` | optional: the app's own output, the text of `results/app-log.txt` as `scripts/app-log.sh` writes it for this failure |
+| `also_accepted` | optional: labels that are right too, each safer than `expected` (see below) |
+| `also_accepted_why` | with `also_accepted`, required: why that safer label is right too, for humans only, like `why` |
+
+**Safer labels accepted too (`also_accepted`).** Some cases sit where the triage agent's own rules give two answers.
+Such a case may list a second label that counts in the report's **Accepted** count, never in its **Accuracy**,
+which stays strict. The rule:
+- **Only a safer label.** A wrong answer costs more the more the pipeline does with it: `REAL_BUG` puts the failure
+  in front of a human (an issue); `ENV` and `FLAKY` explain it away; `SELECTOR_DRIFT` lets the healer change the
+  test, which can hide a real bug. An accepted label must cost less than the expected one, so `SELECTOR_DRIFT` is
+  never an alternative (to `REAL_BUG`, `ENV` or `FLAKY`), nothing is accepted beside `REAL_BUG`, and neither `ENV` nor
+  `FLAKY` stands in for the other.
+- **With its reason** in `also_accepted_why`: which of the agent's rules make the safer label right too. Like `why`,
+  it never reaches a workspace, and a file or a log that quotes it gives the answer away.
+- **Not to hide noise or a weak prompt.** Accept a label only when the case's evidence can't decide between the two
+  under the agent's rules, not because the agent misses the case.
+
+`--check` refuses an `also_accepted` that isn't safer, isn't a list of labels, or comes without its reason.
+`tests/run-tests.sh` checks that.
+
+**T25** is the one such case: a test id that now sits on a recommendation card's price. Its expected label is
+`SELECTOR_DRIFT` (the product's own price is on the page and right), and `REAL_BUG` is accepted too. Rule 3 says that
+a failed value assertion with the element found is `REAL_BUG`. Nothing in the workspace proves that the test id was
+ever on the product's price, as page snapshots show no attributes. In eleven runs of 3 repeats it got 20
+`SELECTOR_DRIFT` and 13 `REAL_BUG` answers on the same input, each `REAL_BUG` citing rule 3.
 
 To add a case, add its line and make sure `triage/project/` has the test, so the failing step exists. Without the
 test file, the workspace gets a stub test, and `--check` warns. For a real failure from a consumer run, take it from
@@ -235,6 +259,8 @@ The report is printed and added to the job summary. It shows:
 - **Accuracy:** correct runs out of all scored runs, with a 95% range: Wilson's interval for that proportion. It
   takes the runs as independent, which the repeats of one case aren't, so it is if anything too narrow. Two evals
   whose ranges overlap may differ by noise alone; compare their per-case tables too.
+- **Accepted:** beside the accuracy, the runs that gave the expected label or one the case lists in
+  `also_accepted`, with its range. The per-case table and the wrong answers mark such answers "(accepted)".
 - **Invalid runs:** how many runs went for the answer key. They are not scored, and the **Invalid runs** table
   lists each one with what its log showed.
 - **Per-category accuracy:** the same for each expected label, with its range.
@@ -256,8 +282,9 @@ The report is printed and added to the job summary. It shows:
   A case below full agreement is where the noise sits; one that is unanimous but wrong is a steady miss.
 
 `triage/results/<date>-<engine>-<model>.json` holds the same numbers (`summary.scored` and `summary.invalid` count
-the runs; `summary.accuracy_range` and each category's `range` are the 95% ranges, as fractions; `summary.per_case`
-has each case's runs, correct runs, agreement and answers) and every run: case, answer, reason, exit code, seconds, and `invalid` with `invalid_context` for an
+the runs; `summary.accuracy_range` and each category's `range` are the 95% ranges, as fractions; `summary.accepted`,
+`summary.accepted_accuracy` and `summary.accepted_range` count the accepted labels too; `summary.per_case` has each
+case's runs, correct and accepted runs, agreement and answers) and every run: case, answer, reason, exit code, seconds, and `invalid` with `invalid_context` for an
 invalid run. It also records what's needed to compare scores over time:
 - `model` and `engine_version`;
 - `triage_md.blob`: the git object id of `agents/common/triage.md` as tested. The same text always has the same id.
