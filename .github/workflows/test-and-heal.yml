@@ -95,7 +95,11 @@ on:
         type: string
         default: ""
       scratch_paths:
-        description: Folders the app or the tests write into while the healer works (e.g. uploads/), comma- or newline-separated, besides the built-in ones (test-results/, playwright/.auth/, node_modules/.vite/, .angular/cache/, ...). The workspace check before the steps with APP_ENV skips their untracked files and deletes them first, so nothing put there runs with APP_ENV.
+        description: "Paths the app or the tests write into while the healer works (e.g. uploads/, data, **/__pycache__), comma- or newline-separated patterns relative to the repository root (* and ? within a name, ** for any number of folders), besides the built-in ones (test-results/, playwright/.auth/, node_modules/.vite/, .angular/cache/, ...). The workspace check doesn't compare their untracked files but deletes them, and with this input set they are deleted again right before the steps with APP_ENV, after the agents' app has stopped, so nothing put there runs with APP_ENV. List only what is safe to delete: caches and output that are made again (__pycache__, .pytest_cache), and app data the app recreates when it starts or app_reset_command rebuilds. Never the dependencies or the app's own files."
+        type: string
+        default: ""
+      workspace_prepare_command:
+        description: Optional command, run with bash from the repository root after the dependencies are installed and before the workspace check's record, that makes what the app would otherwise create in the workspace when it first runs (e.g. "uv sync", once for each virtual environment). The record then includes it, and a later change to it still stops the job before the steps with APP_ENV. It gets no APP_ENV. Empty runs nothing.
         type: string
         default: ""
       report_defects:
@@ -840,6 +844,15 @@ jobs:
           INSTALL_SCRIPT: ${{ needs.config.outputs.install_script }}
         run: bash "$PLATFORM_DIR/scripts/install-deps.sh"
 
+      # What the app would otherwise create in the workspace when it first runs (a virtual environment, a build), made
+      # now, before the workspace record (workspace_prepare_command): the record includes it, so a later change to it
+      # still stops the job before the steps with APP_ENV. Without APP_ENV; nothing runs without the input.
+      - name: Prepare the workspace
+        if: inputs.workspace_prepare_command != ''
+        env:
+          WORKSPACE_PREPARE_COMMAND: ${{ inputs.workspace_prepare_command }}
+        run: bash -c "$WORKSPACE_PREPARE_COMMAND"
+
       # Playwright only: the browsers the tests need (chromium, unless the playwright_browsers input says
       # otherwise), cached per Playwright version. scripts/install-browsers.sh retries a failing apt and, if it
       # keeps failing, goes on without the system packages as long as the browsers launch.
@@ -1050,6 +1063,24 @@ jobs:
         env:
           LOCATOR_CHECK_DIR: ${{ runner.temp }}/locator-check
         run: bash "$PLATFORM_DIR/scripts/locator-check.sh" targets
+
+      # The scratch paths' untracked files go again right before the steps with APP_ENV, now that the healer's app has
+      # stopped: whatever was put there since the check (by that app, or a process left running) never runs with
+      # APP_ENV. Only with scratch_paths, so the default stays as it was. Not again between the data reset, the app's
+      # start and the test run, which would delete what app_reset_command has just made.
+      - name: Delete the scratch paths before the steps with APP_ENV
+        if: steps.changes.outputs.changed == 'true' && inputs.scratch_paths != ''
+        env:
+          WORKSPACE_RECORD: ${{ runner.temp }}/workspace-record.json
+          WORKSPACE_DIGEST: ${{ steps.workspace.outputs.digest }}
+          WORKSPACE_SCRIPT: ${{ steps.workspace.outputs.script }}
+        run: |
+          script="$PLATFORM_DIR/scripts/check-workspace.sh"
+          if [ "$(sha256sum "$script" | cut -d ' ' -f 1)" != "$WORKSPACE_SCRIPT" ]; then
+            echo "::error title=Workspace check::$script changed after the record, so it can't delete the scratch paths; the job stops before the steps with APP_ENV."
+            exit 1
+          fi
+          bash "$script" clean
 
       # The healer's own runs don't get APP_ENV: agents never receive the app's secrets while they work. This run
       # does, in this step only, so the healed suite also runs against the app as the test job ran it. It runs on the
