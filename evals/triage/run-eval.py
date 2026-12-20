@@ -1322,6 +1322,7 @@ def main():
         "repeats": opts.repeats,
         "max_turns": step["max_turns"],
         "prompt": step["prompt"],
+        "app_log_prompt": step["app_log_prompt"],
         **facts,
         "deleted_before_agents": hidden,
     }

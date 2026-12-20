@@ -28,18 +28,25 @@
 #     warning, ...) with the stack trace below them, then the start-up's first lines, then the latest lines. A mark
 #     shows where lines were left out. A line keeps at most 1000 characters, cut after the redaction.
 # Redaction, before anything is kept, by these rules in this order:
-#   - private keys (PEM blocks), and every APP_ENV value of 4 characters or more, also URL- and JSON-escaped and in
-#     base64 (shorter values are too short to be secret and would cut up every line);
+#   - private keys (PEM blocks, PGP's too), and every APP_ENV value of 4 characters or more, trimmed too: each of its
+#     characters as it is or escaped for JSON (\", \/, \u0026 as Go, Gson and .NET write them), URL-encoded (%2F or
+#     %2f, + for a space, or left as encodeURIComponent leaves it) or as an HTML or XML entity; and its base64 wherever
+#     it starts in what is encoded (shorter values are too short to be secret and would cut up every line);
 #   - passwords in URLs (scheme://user:password@host);
-#   - the values of Authorization, Proxy-Authorization, Cookie, Set-Cookie and API-key or token headers, quoted, in
-#     brackets, after "Name:" to the end of the line, or after "name=";
-#   - Bearer, Basic, Digest and Negotiate credentials, and JSON Web Tokens;
+#   - the values of Authorization, Proxy-Authorization, Cookie, Set-Cookie and API-key or token headers: quoted (also
+#     with escaped quotes), in brackets, after "Name:" or "Name =>" to the end of the line, or after "name=";
+#   - Bearer, Digest and Negotiate credentials, Basic ones that decode to user:password, and JSON Web Tokens;
 #   - tokens of known formats: GitHub, GitLab, Slack, AWS access key IDs, Google API keys, Stripe, OpenAI-style sk-
 #     keys (Anthropic, OpenRouter, DeepSeek too), npm, Hugging Face, SendGrid;
-#   - the value of a key named like a password, secret, passphrase, private key, client secret or API or access key,
-#     unless it is empty, true, false, null or the name of a variable (OPENAI_API_KEY); and of a key named like a
-#     token, session id or signature when the value looks like one (8 characters or more with letters and digits, or
-#     16 or more of base64): "max_tokens=1000" and "token: expired" stay.
+#   - the value of a key named like a password, secret, passphrase, private key, API, access or account key, or
+#     named exactly pass, pw, auth or sig, unless it is empty, true, false, null or the name of a variable
+#     (OPENAI_API_KEY); and of a key named like a token, session id, signature or credentials when the value looks
+#     like one (8 characters or more with letters and digits, or 16 or more of base64): "max_tokens=1000" and
+#     "token: expired" stay. As key: value, key=value, key => value, [key] => value, user[key]=value, --key value,
+#     <key>value</key>, and in JSON inside a JSON string.
+# While the rules run, a redacted part is a placeholder of word characters, so a later rule still sees the token or
+# value it was part of. A key starts where no word does, so the rules take linear time. An unfinished last line (the
+# app is still writing it) is left out, and so is a line of more than 64 KB.
 # Each match becomes [REDACTED]. tests/run-tests.sh checks the rules on tests/app-log/.
 # Exit code: 0, also when there is no log to keep (then nothing is written); 1 when the excerpt can't be written.
 set -euo pipefail
@@ -75,6 +82,7 @@ LINE_CHARS = 1000
 MARGIN = 2.0                  # seconds either side of a failing test's time
 ATTEMPT = 30.0                # seconds an attempt is taken to last when the report has no time for it
 MIN_SECRET = 4                # shorter APP_ENV values are left: too short to be secret, they would cut up every line
+LONG_LINE = 64 * 1024         # bytes; a longer line is left out whole
 READ_HEAD = 4 * 1024 * 1024   # of a log longer than READ_HEAD + READ_TAIL, only its start and its end are read
 READ_TAIL = 60 * 1024 * 1024
 HEADER = """# The app's own output from the test run (redacted)
@@ -92,13 +100,17 @@ def say(text):
 
 
 # ---------------------------------------------------------------------------------------------------------- redaction
+MARK = "Xq7Zv2Wk9Jp4"   # stands in for each redacted part while the rules run: word characters, so a later rule still
+                        # sees the token or value it is part of; it becomes [REDACTED] at the end
+Q = r"""(?:\\?["'])"""   # a quote, also an escaped one, as in JSON inside a JSON string
+QUOTED = r""""(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|\\"(?:(?!\\").)*\\"|\\'(?:(?!\\').)*\\'"""
 HEADERS = (r"(?:proxy-)?authorization|set-cookie|cookie|x-api-key|x-auth-token|x-access-token|x-csrf-token"
            r"|x-xsrf-token|x-amz-security-token|api-key|apikey")
-QUOTED = r""""(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'"""   # a double- or single-quoted string, escapes included
-HEADER_QUOTED = re.compile(rf"""(?i)(["']?\b(?:{HEADERS})\b["']?\s*[:=]\s*)({QUOTED}|\[[^\]]*\])""")
-HEADER_COLON = re.compile(rf"""(?i)(\b(?:{HEADERS})\b["']?\s*:\s*)(?![\s"'\[])(.+)$""")
-HEADER_EQUALS = re.compile(rf"""(?i)(\b(?:{HEADERS})\b["']?\s*=\s*)(?![\s"'\[])([^\s&,]+)""")
-SCHEME = re.compile(r"(?i)\b(bearer|basic|digest|negotiate)(\s+)([A-Za-z0-9._~+/=-]{8,})")
+HEADER_QUOTED = re.compile(rf"""(?i)({Q}?(?<![\w-])(?:{HEADERS}){Q}?\s*(?:=>|[:=])\s*)({QUOTED}|\[[^\]]*\])""")
+DONE = rf"""(?!{MARK}(?:[\s"',;\]]|$))"""   # not a value that is already redacted whole
+HEADER_COLON = re.compile(rf"""(?i)((?<![\w-])(?:{HEADERS}){Q}?\]?\s*(?::|=>)\s*)(?![\s"'\[\\]){DONE}(.+)$""")
+HEADER_EQUALS = re.compile(rf"""(?i)((?<![\w-])(?:{HEADERS}){Q}?\s*=(?!>)\s*)(?![\s"'\[\\]){DONE}([^\s&,]+)""")
+SCHEME = re.compile(r"(?i)(?<![\w-])(bearer|basic|digest|negotiate)(\s+)([A-Za-z0-9._~+/=-]{8,})")
 JWT = re.compile(r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]*")
 KNOWN = re.compile(r"""(?x)
       \bgh[pousr]_[A-Za-z0-9]{30,}
@@ -114,43 +126,97 @@ KNOWN = re.compile(r"""(?x)
     | \bhf_[A-Za-z0-9]{30,}
     | \bSG\.[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{16,}
 """)
-URL_CREDENTIALS = re.compile(r"(?i)\b([a-z][a-z0-9+.-]*://[^/\s:@]*:)([^/\s@]+)(@)")
-STRONG = r"passw(?:or)?d|passwd|pwd|passphrase|secret|private[_-]?key|api[_-]?key|apikey|access[_-]?key"
+URL_CREDENTIALS = re.compile(r"(?i)(?<![a-z0-9+.-])([a-z][a-z0-9+.-]*://[^/\s:@]*:)([^/\s@]+)(@)")
+# Key names. STRONG: the value is a secret whatever it looks like. WEAK: only when the value looks like one. SHORT:
+# only as the whole name (pass=, pw=, auth=, Azure's sig=), never inside a longer one (passed=, author=).
+STRONG = (r"passw(?:or)?d|passwd|pwd|passphrase|secret|private[_-]?key|api[_-]?key|apikey|access[_-]?key"
+          r"|account[_-]?key")
 WEAK = r"token|session[_-]?(?:id|key)|sessionid|signature"
+SHORT_STRONG = ("pass", "pw", "auth", "sig")
+SHORT_WEAK = ("credential", "credentials")
+NAME = rf"(?:[\w.-]*(?:{STRONG}|{WEAK})[\w.-]*|(?:{'|'.join(SHORT_STRONG + SHORT_WEAK)})(?![\w.-]))"
+# A key and its value: "key": "v", 'key': 'v', key=v, key: v, "key"=>"v" (Ruby, Node's Map), [key] => v (PHP),
+# user[key]=v (Rails), --key=v, and JSON inside a JSON string (\"key\":\"v\"). The key starts where no word does, so
+# a long run of word characters is tried once, not at every character.
 KEY_VALUE = re.compile(rf"""(?ix)
-    (?P<key>["']?[\w.-]*(?:{STRONG}|{WEAK})[\w.-]*["']?)
-    (?P<sep>\s*[:=]\s*)
-    (?P<value>"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s,;&"'<>(){{}}\[\]]+)
+    (?P<key>(?:\[|-{{1,2}}|(?<![\w.\[-]){Q}?)(?P<name>{NAME}){Q}?\]?)
+    (?P<sep>\s*(?:=>|[:=])\s*)
+    (?P<value>{QUOTED}|[^\s,;&"'<>(){{}}\[\]\\]+)
 """)
+XML_VALUE = re.compile(rf"(?i)(<(?P<tag>(?:[\w.-]+:)?(?P<name>{NAME}))(?:\s[^<>]*)?>)([^<]+)(</(?P=tag)>)")
+CLI_FLAG = re.compile(rf"""(?i)(?<![\w-])(--?(?P<name>{NAME}))(\s+)(?!-)(?P<value>{QUOTED}|[^\s"']+)""")
 NOT_SECRET = re.compile(r"(?i)(?:|true|false|null|none|nil|undefined|-|\*+|<[^>]*>|\[[^\]]*\])")
 VARIABLE = re.compile(r"[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+")   # the name of a variable, such as OPENAI_API_KEY
 SECRET_LIKE = re.compile(r"(?=.*[A-Za-z])(?=.*\d)[^\s]{8,}|[A-Za-z0-9+/=_.-]{16,}")
-PEM_BEGIN = re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----")
-PEM_END = re.compile(r"-----END [A-Z0-9 ]*PRIVATE KEY-----")
-PEM_INLINE = re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|$)")
+PEM_BEGIN = re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----")
+PEM_END = re.compile(r"-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----")
+PEM_INLINE = re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----.*?"
+                        r"(?:-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----|$)")
+JSON_ESCAPES = {"\b": "b", "\f": "f", "\n": "n", "\r": "r", "\t": "t"}
+ENTITIES = {"&": "amp", "<": "lt", ">": "gt", '"': "quot", "'": "apos"}
+
+
+def encoded(char):
+    """A regex for one character of a secret, as an app may print it: as it is, or escaped for JSON (\\", \\/,
+    \\u0026, as Go, Gson and .NET write them), URL-encoded (%2F or %2f, + for a space) or as an HTML or XML entity."""
+    if char.isascii() and char.isalnum():
+        return re.escape(char)
+    code = ord(char)
+    forms = [re.escape(char), r"\\" + re.escape(char),
+             "".join(f"%{byte:02x}" for byte in char.encode("utf-8")), rf"&#0*{code};", rf"&#x0*{code:x};"]
+    if code < 0x10000:
+        forms.append(rf"\\u{code:04x}")
+    if char in JSON_ESCAPES:
+        forms.append(rf"\\{JSON_ESCAPES[char]}")
+    if char in ENTITIES:
+        forms.append(f"&{ENTITIES[char]};")
+    if char == " ":
+        forms.append(r"\+")
+    return "(?i:" + "|".join(forms) + ")"
+
+
+def base64_forms(raw):
+    """The secret's characters in base64 wherever it starts in what is encoded (at a byte offset of 0, 1 or 2 within
+    a group of three), as the Actions log masker takes them: only the characters that hold nothing but the secret."""
+    forms = set()
+    for shift in range(3):
+        text = base64.b64encode(b"\0" * shift + raw).decode()
+        part = text[-(-8 * shift // 6):(8 * (shift + len(raw))) // 6]
+        if len(part) >= 6:
+            forms |= {part, part.replace("+", "-").replace("/", "_")}
+    return forms
 
 
 def app_env_values():
-    """The values APP_ENV sets, as load-app-env.sh reads them (a line without "=" counts whole), of MIN_SECRET
-    characters or more, in every form the app might print them: as they are, trimmed, URL- and JSON-escaped, in
-    base64. Longest first, so a value is never left half replaced."""
+    """A pattern per value APP_ENV sets, as load-app-env.sh reads them (a line without "=" counts whole), of MIN_SECRET
+    characters or more, trimmed too: each character as it is or in any of the escapes above, and the value in base64.
+    Longest first, so a value is never left half replaced."""
     values = set()
     for line in (os.environ.get("APP_ENV") or "").splitlines():
         line = line.rstrip("\r").lstrip()
         if line and not line.startswith("#"):
-            values.add(line.split("=", 1)[1] if "=" in line else line)
-    forms = set()
-    for value in values:
-        for plain in {value, value.strip()}:
-            if len(plain) < MIN_SECRET:
-                continue
-            raw = plain.encode("utf-8")
-            forms |= {plain, urllib.parse.quote(plain, safe=""), urllib.parse.quote(plain),
-                      urllib.parse.quote_plus(plain), json.dumps(plain)[1:-1],
-                      json.dumps(plain)[1:-1].replace("/", "\\/"),  # a JSON writer that escapes "/" (PHP's)
-                      base64.b64encode(raw).decode(), base64.b64encode(raw).decode().rstrip("="),
-                      base64.urlsafe_b64encode(raw).decode().rstrip("=")}
-    return sorted((form for form in forms if len(form) >= MIN_SECRET), key=len, reverse=True)
+            value = line.split("=", 1)[1] if "=" in line else line
+            values |= {plain for plain in (value, value.strip()) if len(plain) >= MIN_SECRET}
+    patterns = [(len(value), "".join(encoded(char) for char in value)) for value in values]
+    patterns += [(len(form), re.escape(form)) for value in values for form in base64_forms(value.encode("utf-8"))]
+    return [re.compile(pattern) for _, pattern in sorted(patterns, key=lambda item: -item[0])]
+
+
+def unquote(value):
+    """(opening quote, the value inside, closing quote) of a matched value, quoted or escaped-quoted or bare."""
+    for quote in ('\\"', "\\'", '"', "'"):
+        if len(value) >= 2 * len(quote) and value.startswith(quote) and value.endswith(quote):
+            return quote, value[len(quote):-len(quote)], quote
+    return "", value, ""
+
+
+def basic_pair(token):
+    """Whether a Basic credential's base64 decodes to user:password (a word such as "authentication" doesn't)."""
+    try:
+        decoded = base64.b64decode(token, validate=True)
+    except (ValueError, TypeError):
+        return False
+    return b":" in decoded and all(32 <= byte < 127 for byte in decoded)
 
 
 class Redactor:
@@ -165,38 +231,58 @@ class Redactor:
         self.count += n
         return text
 
+    def secret(self, name, inner):
+        """Whether the value of a key with this name is a secret: not when it is already redacted, empty, true,
+        false, null, a placeholder or a variable's name; for a WEAK name only when it looks like a secret."""
+        if not inner.replace(MARK, "") or NOT_SECRET.fullmatch(inner) or VARIABLE.fullmatch(inner):
+            return False
+        name = name.lower()
+        return bool(re.search(STRONG, name) or name in SHORT_STRONG or SECRET_LIKE.fullmatch(inner))
+
     def key_value(self, m):
-        value = m.group("value")
-        quote = value[0] if value[:1] in "\"'" and len(value) >= 2 and value[-1] == value[0] else ""
-        inner = value[1:-1] if quote else value
-        if REDACTED in inner or NOT_SECRET.fullmatch(inner) or VARIABLE.fullmatch(inner):
+        opening, inner, closing = unquote(m.group("value"))
+        if not self.secret(m.group("name"), inner):
             return m.group(0)
-        if not re.search(STRONG, m.group("key"), re.I) and not SECRET_LIKE.fullmatch(inner):
-            return m.group(0)  # a token, session id or signature key whose value doesn't look like one
         self.count += 1
-        return f"{m.group('key')}{m.group('sep')}{quote}{REDACTED}{quote}"
+        return f"{m.group('key')}{m.group('sep')}{opening}{MARK}{closing}"
+
+    def xml_value(self, m):
+        if not self.secret(m.group("name"), m.group(4).strip()):
+            return m.group(0)
+        self.count += 1
+        return f"{m.group(1)}{MARK}{m.group(5)}"
+
+    def cli_flag(self, m):
+        opening, inner, closing = unquote(m.group("value"))
+        if not self.secret(m.group("name"), inner):
+            return m.group(0)
+        self.count += 1
+        return f"{m.group(1)}{m.group(3)}{opening}{MARK}{closing}"
 
     def scheme(self, m):
-        if not re.search(r"[0-9._~+/=-]", m.group(3)):
+        token = m.group(3)
+        if not (re.search(r"[0-9._~+/=-]", token) or len(token) >= 16
+                or (m.group(1).lower() == "basic" and basic_pair(token))):
             return m.group(0)  # "Basic authentication": a word, not a credential
         self.count += 1
-        return f"{m.group(1)}{m.group(2)}{REDACTED}"
+        return f"{m.group(1)}{m.group(2)}{MARK}"
 
     def __call__(self, text):
-        for value in self.values:
-            if value in text:
-                self.count += text.count(value)
-                text = text.replace(value, REDACTED)
-        text = self.sub(PEM_INLINE, REDACTED, text)
-        text = self.sub(URL_CREDENTIALS, rf"\1{REDACTED}\3", text)
+        for pattern in self.values:
+            text = self.sub(pattern, MARK, text)
+        text = self.sub(PEM_INLINE, MARK, text)
+        text = self.sub(URL_CREDENTIALS, rf"\1{MARK}\3", text)
         text = self.sub(HEADER_QUOTED, lambda m: m.group(1) + (
-            REDACTED if m.group(2)[0] == "[" else f"{m.group(2)[0]}{REDACTED}{m.group(2)[0]}"), text)
-        text = self.sub(HEADER_COLON, rf"\1{REDACTED}", text)
-        text = self.sub(HEADER_EQUALS, rf"\1{REDACTED}", text)
+            MARK if m.group(2)[0] == "[" else "{0}{1}{0}".format(unquote(m.group(2))[0], MARK)), text)
+        text = self.sub(HEADER_COLON, rf"\1{MARK}", text)
+        text = self.sub(HEADER_EQUALS, rf"\1{MARK}", text)
         text = SCHEME.sub(self.scheme, text)
-        text = self.sub(JWT, REDACTED, text)
-        text = self.sub(KNOWN, REDACTED, text)
-        return KEY_VALUE.sub(self.key_value, text)
+        text = self.sub(JWT, MARK, text)
+        text = self.sub(KNOWN, MARK, text)
+        text = XML_VALUE.sub(self.xml_value, text)
+        text = CLI_FLAG.sub(self.cli_flag, text)
+        text = KEY_VALUE.sub(self.key_value, text)
+        return text.replace(MARK, REDACTED)
 
 
 # ----------------------------------------------------------------------------------------------------- the app's log
@@ -207,11 +293,15 @@ CONTROL = re.compile(r"[\x00-\x08\x0b-\x1f\x7f]")
 class Line:
     def __init__(self, offset, raw):
         self.offset = offset
+        self.time = None
+        self.pem = False
+        self.long = len(raw) > LONG_LINE  # left out whole: the rules would take long on it, and it can't be shown
+        if self.long:
+            self.text = f"[\N{HORIZONTAL ELLIPSIS} a line of {len(raw)} bytes left out \N{HORIZONTAL ELLIPSIS}]"
+            return
         text = raw.decode("utf-8", "replace").rstrip("\r")
         text = text.rsplit("\r", 1)[-1]  # a progress bar redrawn with \r: what the terminal would show
         self.text = CONTROL.sub("", ANSI.sub("", text))
-        self.time = None
-        self.pem = False
 
 
 def read_log(path):
@@ -228,9 +318,8 @@ def read_log(path):
             fh.seek(start)
             data = fh.read(end - start)
             offset = start
-            parts = data.split(b"\n")
-            if parts[-1] == b"":  # the newline that ends the last line, or an empty log
-                parts.pop()
+            parts = data.split(b"\n")[:-1]  # without the end after the last newline: an unfinished line, which
+                                             # could hold a secret's start without its end
             for k, part in enumerate(parts):
                 if not (n > 0 and k == 0 and start > 0):  # the tail starts inside a line: drop its end
                     lines.append(Line(offset, part))
@@ -477,7 +566,8 @@ def main():
     else:
         inside = set(range(len(run)))
     for line in startup + [run[k] for k in sorted(inside)]:  # only what may go in is redacted, and all of it is
-        line.text = REDACTED if line.pem else redact(line.text)
+        if not line.long:
+            line.text = REDACTED if line.pem else redact(line.text)
 
     text = [HEADER]
     if ready:

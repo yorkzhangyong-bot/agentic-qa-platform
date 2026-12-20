@@ -183,7 +183,10 @@
 #                    runs only with app_start_command and has a stop that runs after a failure too. Skipped on Windows
 #                    (needs process groups and curl).
 #   app-log.sh       tests/app-log/redaction.log, with redaction.env as APP_ENV, must come out line by line as
-#                    redaction.expected, with no APP_ENV value of 4 characters or more left. The excerpt keeps the
+#                    redaction.expected, with no APP_ENV value of 4 characters or more left, in any of the encodings
+#                    apps print (JSON escapes, URL-encoding in either case, entities, base64 at any offset) or inside
+#                    another secret; an unfinished last line and a line over 64 KB never go in, and long lines take
+#                    linear time. The excerpt keeps the
 #                    start-up and the failing tests' times (Playwright: each failed attempt's, from its
 #                    error-context.md and the test's time; Cypress: a failing suite's; Selenium: the whole run, saying
 #                    why), the problems with their stack traces, the first and last lines within its limits, no ANSI
@@ -3676,6 +3679,24 @@ check_texts app-log-limits "$al/transcript" "+] startup line 1." "+] startup lin
   "+] INFO coloured line" "-[32m" "+] progress 100% done" "-progress 50%" "+] the last line" \
   "+more characters]" "-fixture-long" "-fixture-lo"
 if [ "$size" -lt 45000 ]; then ok "app-log-size-cap"; else bad "app-log-size-cap" "results/app-log.txt has $size bytes"; fi
+# An unfinished last line (the app is still writing it) never goes in: it could hold a secret's start without its
+# end. The rules take linear time: a 60 KB word, or 60 KB of "a.", take well under a second each; a line over 64 KB
+# is left out whole.
+al_reset
+{
+  printf 'first line\n'
+  python3 -c 'import sys; sys.stdout.write("x" + "a1" * 30000 + "\n" + "a." * 30000 + "\n" + "z" * 70000 + "\n")'
+  printf 'key SuperSecretV'
+} > "$al/srv/app.log"
+started=$SECONDS
+al_run
+check_texts app-log-unfinished-and-long-lines "$al/transcript" "+] first line" "+more characters]" \
+  "+[… a line of 70000 bytes left out …]" "-SuperSecret" "-zzzzzzzzzz"
+if [ $((SECONDS - started)) -lt 20 ]; then
+  ok "app-log-rules-take-linear-time"
+else
+  bad "app-log-rules-take-linear-time" "app-log.sh took $((SECONDS - started))s on three long lines"
+fi
 # No log (app-server.sh didn't run in this job): nothing is written, and an older excerpt doesn't stay. An app that
 # printed nothing gets an excerpt that says so.
 al_reset
@@ -3724,12 +3745,18 @@ expect(-1 not in order and order == sorted(order) and order[1] == order[0] + 1 a
        f"the excerpt must be kept right after the test run and right before the stop, before the collection: {order}")
 expect(keep.get("if") == "inputs.app_start_command != '' && steps.run.outcome == 'failure'",
        f"the excerpt only after a failed run with app_start_command: {keep.get('if')}")
-expect(keep.get("continue-on-error") is True, "the excerpt is extra: its step must never fail the test job")
+expect(keep.get("continue-on-error") is True and keep.get("timeout-minutes") == 5,
+       "the excerpt is extra: its step must never fail the test job, nor hold it up for more than 5 minutes")
 expect(keep.get("env") == {"APP_ENV": "${{ secrets.APP_ENV }}", "FRAMEWORK": "${{ inputs.framework }}",
                            "REPORT_GLOB": "${{ needs.config.outputs.report_glob }}",
                            "ERROR_CONTEXT_GLOB": "${{ needs.config.outputs.error_context_glob }}"},
        f"the excerpt step's env: {keep.get('env')}")
 expect(keep.get("run", "").strip() == "bash .agentic-qa/scripts/app-log.sh", f"the excerpt step's run: {keep.get('run')}")
+# Without app_start_command the agents' instructions are as before: only the triage step's note names the file.
+root = folder.parent.parent
+named = [path for path in ("agents/common/triage.md", "AGENT-RULES.md")
+         if "app-log" in (root / path).read_text(encoding="utf-8")]
+expect(not named, f"the agents' instructions must not depend on the app's output, only the prompt note: {named}")
 collect = next((step for step in steps if step.get("name") == "Collect results and reports"), {})
 expect("results/**" in collect.get("run", ""), "the test-results artifact must collect results/, the excerpt with it")
 triage = next((step for step in jobs["triage"]["steps"] if step.get("id") == "triage"), {})

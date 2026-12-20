@@ -46,3 +46,36 @@ key=[REDACTED] rest
 [REDACTED]
 [REDACTED]
 after the key
+{"msg":"connect","value":"[REDACTED]"}
+{"k":"[REDACTED]"}
+redirect to [REDACTED]
+{"url":"[REDACTED]"}
+GET /echo?q=[REDACTED]&x=1
+<note>[REDACTED]</note>
+{"auths":{"registry":{"blob":"Ym90Om[REDACTED]"}}}
+{"body":"{\"access_token\":\"[REDACTED]\",\"refresh_token\":\"[REDACTED]\"}"}
+{"req":"{\"password\":\"[REDACTED]\",\"user\":\"ada\"}"}
+{"h":"{\"cookie\":\"[REDACTED]\"}"}
+{"password"=>"[REDACTED]", "name"=>"ada"}
+[password] => [REDACTED]
+Map(1) { 'password' => '[REDACTED]' }
+{'cookie' => '[REDACTED]'}
+Parameters: {"user"=>{"email"=>"ada@example.com", "password"=>"[FILTERED]"}}
+user[password]=[REDACTED]&user[email]=ada%40example.com
+<credentials><password>[REDACTED]</password></credentials>
+exec: pg_dump --password [REDACTED] --host db
+pass=[REDACTED] pw=[REDACTED] auth=[REDACTED] sig=[REDACTED]
+passed=12 author=Ada authority=root
+DefaultEndpointsProtocol=https;AccountName=acct;AccountKey=[REDACTED];EndpointSuffix=core.windows.net
+Basic [REDACTED]
+Cookie: [REDACTED]
+Authorization: [REDACTED]
+token [REDACTED]
+session_id=[REDACTED]
+listening on :[REDACTED]
+Invalid credentials: user not found
+credentials=[REDACTED]
+[REDACTED]
+[REDACTED]
+[REDACTED]
+[REDACTED]

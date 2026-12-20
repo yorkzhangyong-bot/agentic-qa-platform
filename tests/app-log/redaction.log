@@ -48,3 +48,36 @@ MIIEowIBAAKCAQEAfixturefixturefixture
 fixturefixturefixturefixture==
 -----END RSA PRIVATE KEY-----
 after the key
+{"msg":"connect","value":"p\u0026ss\u003cw0rd\u003ex"}
+{"k":"c2lnbmluZy1rZXktZml4dHVyZQ\u003d\u003d"}
+redirect to https%3a%2f%2facct.blob.core.windows.net%2fc%3fsv%3d2024%26sig%3dfixtureSig%252Bab
+{"url":"https://acct.blob.core.windows.net/c?sv=2024\u0026sig=fixtureSig%2Bab"}
+GET /echo?q=P%40ssw0rd!fixture(1)*&x=1
+<note>p&amp;ss&lt;w0rd&gt;x</note>
+{"auths":{"registry":{"blob":"Ym90OmRja3ItZml4dHVyZS03Nzg4"}}}
+{"body":"{\"access_token\":\"ya29.fixtureAccess01\",\"refresh_token\":\"1//0gFixtureRefresh02\"}"}
+{"req":"{\"password\":\"Hunter2!xyz\",\"user\":\"ada\"}"}
+{"h":"{\"cookie\":\"sid=fixture-c00kie\"}"}
+{"password"=>"fixture-ruby-pass", "name"=>"ada"}
+[password] => fixture-php-pass
+Map(1) { 'password' => 'fixture-node-pass' }
+{'cookie' => 'sid=fixture-ruby-cookie'}
+Parameters: {"user"=>{"email"=>"ada@example.com", "password"=>"[FILTERED]"}}
+user[password]=fixture-rails-pass&user[email]=ada%40example.com
+<credentials><password>fixture-xml-pass</password></credentials>
+exec: pg_dump --password fixture-cli-pass --host db
+pass=fixture-pass1 pw=fixture-pw2 auth=fixture-auth3 sig=fixtureSig4
+passed=12 author=Ada authority=root
+DefaultEndpointsProtocol=https;AccountName=acct;AccountKey=fixtureAccountKey0123==;EndpointSuffix=core.windows.net
+Basic dXNlcjpwYXNz
+Cookie: myshop_session=eyJpdiI6fixture
+Authorization: client-4821:9b74c9fixturehmac
+token ghp_AbCdEf3000GhIjKlMnOpQrStUvWxYz0123456789
+session_id=a1b2c3000d4e5f6a7b8c
+listening on :3000
+Invalid credentials: user not found
+credentials=abc123def456
+-----BEGIN PGP PRIVATE KEY BLOCK-----
+lQOYBFfixturePGPkeyBody
+=fixt
+-----END PGP PRIVATE KEY BLOCK-----

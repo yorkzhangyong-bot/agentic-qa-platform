@@ -259,7 +259,8 @@ invalid run. It also records what's needed to compare scores over time:
 - `snapshots`: whether the cases had their `error-context.md` files. Without them, the file name ends in
   `-no-snapshots`;
 - `app_logs`, and `app_log_cases`, the cases that have one: whether those cases got their app log. Without it, the
-  file name ends in `-no-app-logs`.
+  file name ends in `-no-app-logs`. `app_log_prompt` is the note those cases' prompt got, which says how to use the
+  app's output; `triage.md` doesn't.
 
 The workflow uploads the result file as the artifact `triage-eval-results`, and each run's `agent.log` and
 `result.json` as `triage-eval-logs`. To keep the history, commit the result file to `evals/triage/results/`, and

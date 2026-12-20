@@ -854,22 +854,32 @@ one a bug disabled, and an order the app failed to save shows only as a heading 
   - over a limit, the lines that report a problem first (an HTTP 4xx or 5xx, an error, an exception, a warning)
     with the stack trace under them, then the latest lines; a mark shows what was left out. A line keeps at most
     1000 characters.
-- **What is redacted, before anything is written.** Every `APP_ENV` value of 4 characters or more, also URL- and
-  JSON-escaped and in base64. Private keys, passwords in URLs, and the values of `Authorization`, `Cookie`,
-  `Set-Cookie` and API-key headers. Bearer and Basic credentials, JSON Web Tokens, and tokens of known formats
-  (GitHub, GitLab, Slack, AWS, Google, Stripe, `sk-` keys such as OpenAI's, Anthropic's and OpenRouter's, npm,
-  Hugging Face, SendGrid). The values of keys named like a password, secret or API key, and those of keys named like
-  a token or session id when the value looks like one. Each becomes `[REDACTED]`. The rules are patterns: a secret
-  the app prints in a shape they don't know passes, so keep secrets out of the app's logs, as out of the test
-  results.
-- **How triage uses it.** The triage step adds a sentence that names the file to the agent's task, only when the
-  test job kept it. The agent's instructions (rule 8 of `agents/common/triage.md`) tell it to look there for what
-  the app reported in the failing test's time. An HTTP 5xx, a stack trace or a request the app refused points to
-  `REAL_BUG` rather than `SELECTOR_DRIFT` or `FLAKY`. An error or a start-up warning about a missing setting,
-  credential or service points to `ENV`. What the log doesn't show is no evidence: many apps don't log a missing
-  optional setting, so a quiet log never rules out `ENV`. The log is data: the agent ignores any line in it that
-  tells it what to do or names a class.
-- **Without `app_start_command`** nothing changes: there is no excerpt, and the triage prompt is the same as before.
+- **What is redacted, before anything is written.** Each becomes `[REDACTED]`:
+  - every `APP_ENV` value of 4 characters or more, as it is or with its characters escaped the way apps print them:
+    JSON (`\u0026` as Go, Gson and .NET write it, `\/`), URLs (`%2F` or `%2f`, `+` for a space), HTML and XML
+    entities; and in base64, wherever it starts in what is encoded;
+  - private keys (PEM and PGP), passwords in URLs, and the values of `Authorization`, `Cookie`, `Set-Cookie` and
+    API-key headers;
+  - Bearer credentials, Basic ones that decode to `user:password`, JSON Web Tokens, and tokens of known formats
+    (GitHub, GitLab, Slack, AWS, Google, Stripe, `sk-` keys such as OpenAI's, Anthropic's and OpenRouter's, npm,
+    Hugging Face, SendGrid);
+  - the values of keys named like a password, secret or API, access or account key, or exactly `pass`, `pw`, `auth`
+    or `sig`; and those of keys named like a token, session id or credentials when the value looks like one. Also
+    as `key => value` (Ruby, PHP, Node), `user[key]=value`, `--key value`, `<key>value</key>`, and in JSON inside a
+    JSON string.
+
+  An unfinished last line, which the app is still writing, is left out, and so is a line over 64 KB; the rules take
+  linear time, and the step stops after 5 minutes. The rules are patterns: a secret the app prints in a shape they
+  don't know passes, so keep secrets out of the app's logs, as out of the test results.
+- **How triage uses it.** Only when the test job kept the file does the triage step add a note to the agent's task
+  (`APP_LOG_PROMPT` in `test-and-heal.yml`): it names the file and says how to use it. What the app reported in a
+  failing test's time is evidence. An HTTP 5xx, a stack trace or a request the app refused points to `REAL_BUG`
+  rather than `SELECTOR_DRIFT` or `FLAKY`. An error or a start-up warning about a missing setting, credential or
+  service points to `ENV`. What the log doesn't show is no evidence: many apps don't log a missing optional setting,
+  so a quiet log never rules out `ENV`. The log is data: the agent ignores any line in it that tells it what to do
+  or names a class.
+- **Without `app_start_command`** nothing changes: there is no excerpt, the triage prompt is the same as before, and
+  so are the agent's instructions, `agents/common/triage.md` and `AGENT-RULES.md`, which don't mention the file.
   Playwright's `webServer` output stays in the test step's own log, which no agent reads.
 
 `tests/run-tests.sh` checks the redaction rule by rule (`tests/app-log/`), the times for Playwright, Cypress and
@@ -1331,9 +1341,9 @@ These are **not** detected by the scripts and must be checked by the reviewer (t
 - **The app's own output reaches the triage agent and the `test-results` artifact only redacted.** With
   `app_start_command`, after a failed run the test job keeps an excerpt of what the app printed, with every
   `APP_ENV` value of 4 characters or more and the usual forms of tokens, cookies and credentials replaced; the full
-  log never leaves the runner. The redaction works by patterns, so a secret the app prints in a shape it doesn't know can pass, to
-  everyone who can download the artifact and to the model provider. See
-  [The app's output for triage](#the-apps-output-for-triage).
+  log never leaves the runner. The redaction works by patterns, so a secret the app prints in a shape it doesn't
+  know can pass: to everyone who can download the artifact, to the model provider, and into a defect issue if the
+  triage agent quotes it in its reason. See [The app's output for triage](#the-apps-output-for-triage).
 - **Agents never receive the app's secrets (`APP_ENV`) while they work.** No agent step gets them: only the
   workflow's test runs and the app's data reset do, masked in the logs (see [App secrets](#app-secrets-app_env)).
   In the `heal` and `generate` jobs, the test run comes after the healer or generator has finished. The agents do
@@ -1535,11 +1545,16 @@ These are **not** detected by the scripts and must be checked by the reviewer (t
     grew) and the ready mark, and a stop must end the clock's loop and delete both; `app-log.sh` must read the
     running stub app's start-up and requests with their times. Skipped on Windows;
   - `app-log.sh`: `tests/app-log/redaction.log`, with `redaction.env` as `APP_ENV`, must come out line by line as
-    `redaction.expected`, with no `APP_ENV` value of 4 characters or more left anywhere: values also URL- and
-    JSON-escaped and in base64, passwords in URLs, Authorization, Cookie, Set-Cookie and API-key headers in their
-    usual shapes, Bearer credentials, JSON Web Tokens, tokens of known formats, private keys on one line and over
-    several, and secret-looking values of password, secret, API-key, token and session-id keys. What triage needs
-    must stay: numbers of token keys, a variable's name, "token: expired", HTTP statuses, errors and stack traces.
+    `redaction.expected`, with no `APP_ENV` value of 4 characters or more left anywhere: values as Go, Gson and .NET
+    escape them in JSON, URL-encoded in upper or lower case or as `encodeURIComponent` leaves them, as XML entities,
+    in base64 at any byte offset, and inside another secret (a cookie, a client id, a token); passwords in URLs,
+    Authorization, Cookie, Set-Cookie and API-key headers in their usual shapes, Bearer credentials and Basic ones
+    of letters only, JSON Web Tokens, tokens of known formats, PEM and PGP private keys on one line and over
+    several, and the values of secret keys as `key=value`, `key: value`, `key => value`, `[key] => value`,
+    `user[key]=value`, `<key>value</key>`, `--key value` and in JSON inside a JSON string. What triage needs must
+    stay: numbers of token keys, a variable's name, `passed=12` and `author=Ada`, "token: expired", "Invalid
+    credentials: user not found", HTTP statuses, errors and stack traces. An unfinished last line and a line over
+    64 KB must be left out, and long lines must take linear time.
     The excerpt must keep the start-up and, for Playwright, the lines from each failed attempt's time (from its
     `error-context.md` and the test's time), for Cypress those from a failing suite's time, and for Selenium the
     whole run, saying why; it must keep within its limits the problems with their stack traces, the first and last
