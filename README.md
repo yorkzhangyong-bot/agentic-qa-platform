@@ -167,10 +167,11 @@ test-and-heal.yml
                   test job kept it) → results/triage.json,
                   app-server.sh stop, check-triage.sh (fails without a usable result),
                   write-summary.sh (with the classifications), upload "triage"
-  heal            app-server.sh start (without APP_ENV), check-workspace.sh record, run-agent.sh healer →
-                  results/heal-report.json (with healer: playwright, Playwright's own healer agent instead; see
-                  Playwright's healer), check-workspace.sh check (the job stops if the healer changed files outside
-                  the test dir), app-server.sh stop, app-server.sh start (with APP_ENV), verification run, app-server.sh stop,
+  heal            workspace_prepare_command, app-server.sh start (without APP_ENV), check-workspace.sh record,
+                  run-agent.sh healer → results/heal-report.json (with healer: playwright, Playwright's own healer
+                  agent instead; see Playwright's healer), check-workspace.sh check (the job stops if the healer
+                  changed files outside the test dir), app-server.sh stop, check-workspace.sh clean (with
+                  scratch_paths), app-server.sh start (with APP_ENV), verification run, app-server.sh stop,
                   anti-cheat.sh, run-agent.sh pr-writer → PR_BODY.md, locator-check.sh (draft on a
                   changed element; before for test IDs, CSS and XPath from the cached record of the last green
                   run), open PR <heal_label>/<run_id> (default auto-heal; or update + comment on the open PR
@@ -183,13 +184,15 @@ test-and-heal.yml
 
 generate-tests.yml
   config ──► generate: fetch-spec.sh → spec.md, stage-agents.sh
-                       app-server.sh start (without APP_ENV) → check-workspace.sh record →
+                       workspace_prepare_command → app-server.sh start (without APP_ENV) →
+                       check-workspace.sh record →
                        run-agent.sh planner → results/plan.md
                        run-agent.sh generator → tests + results/generate-report.json → check-workspace.sh check
                        (the job stops if the agents changed files outside the test dir) → app-server.sh stop
                        (with generator: playwright, Playwright's own planner and generator, between
                        playwright-agent-files.sh record and check; see Playwright's planner and generator)
-                       app-server.sh start (with APP_ENV) → run tests → app-server.sh stop
+                       check-workspace.sh clean (with scratch_paths) → app-server.sh start (with APP_ENV) →
+                       run tests → app-server.sh stop
                        write-summary.sh → anti-cheat.sh → run-agent.sh pr-writer → PR auto-generate/<run_id>
 ```
 
@@ -403,7 +406,8 @@ OpenCode's known gaps:
 | `heal_label` | no | `auto-heal` | Label of this caller's heal pull requests, and the start of their branch names (`<heal_label>/<run_id>`). The `heal` job reuses an open pull request only when it has this label and the same base branch. Create a label other than `auto-heal` in the repository before the first heal run: the `heal` job checks it early, right after the platform's checkout, before anything is installed and before any agent runs, and without it fails and opens no pull request; it creates no label. Give each test-and-heal caller of a repository its own label, so that their heal pull requests never mix; see [Two suites in one repository](#two-suites-in-one-repository). 1 to 50 lowercase letters, digits and hyphens, not starting with a hyphen; anything else fails in the `test` job, before the tests run. It must not be the name of a branch of the repository: git can't create `<heal_label>/<run_id>` beside it. Empty means `auto-heal`. |
 | `defect_max_turns` | no | `20` | Turn budget for the defect-reporter agent. Exact on claude; emulated on opencode. |
 | `locator_renames` | no | `""` | Accessible-name changes the [locator check](#locator-check) accepts after healing, one `old -> new` per line (e.g. `Sign in -> Log in`). Each use is logged and marked in the PR. |
-| `scratch_paths` | no | `""` | Folders the app or the tests write into while the agents work (e.g. `uploads/`), comma- or newline-separated, besides the built-in ones. The [workspace check](#the-workspace-check-before-app_env) skips their untracked files and deletes them before the steps with `APP_ENV`. |
+| `scratch_paths` | no | `""` | Paths the app or the tests write into while the agents work (e.g. `uploads/`, `data`, `**/__pycache__`), comma- or newline-separated patterns relative to the repository root (`*` and `?` within a name, `**` for any number of folders), besides the built-in ones. The [workspace check](#the-workspace-check-before-app_env) doesn't compare their untracked files but deletes them, and with this input set it deletes them again right before the steps with `APP_ENV`. **List only what is safe to delete:** caches and output that are made again, and app data that the app recreates when it starts or `app_reset_command` rebuilds; never dependencies or the app's own files. See [Scratch paths](#scratch-paths-and-workspace_prepare_command). |
+| `workspace_prepare_command` | no | `""` | Command run with bash from the repository root after the dependencies are installed and before the [workspace check's](#the-workspace-check-before-app_env) record, without `APP_ENV`, to make what the app would otherwise create in the workspace when it first runs (e.g. `uv sync` for each virtual environment). The record includes it, so a later change to it still stops the job. |
 | `report_defects` | no | `true` | Open a GitHub issue for each `REAL_BUG` failure, or comment on the open issue for it (see [Defect reporting](#defect-reporting)). |
 | `defect_labels` | no | `bug,agentic-qa` | Comma-separated labels for new defect issues. Missing labels are created; `agentic-qa` is always added, because open issues are found again by it. |
 | `defect_assignees` | no | `""` | Comma-separated GitHub logins to assign new defect issues to. If GitHub rejects them, the issue is opened unassigned and the summary says so. |
@@ -570,7 +574,8 @@ same, and the healer runs on the same engine and model.
 | `playwright_browsers` | no | `""` | Playwright browsers to install, as in `test-and-heal.yml`. |
 | `plan_max_turns` | no | `20` | Turn budget for the planner agent. |
 | `generate_max_turns` | no | `80` | Turn budget for the generator agent. |
-| `scratch_paths` | no | `""` | As in `test-and-heal.yml`: folders the app or the tests write into while the agents work. |
+| `scratch_paths` | no | `""` | As in `test-and-heal.yml`: patterns of what the app or the tests write while the agents work, deleted before the steps with `APP_ENV`; only what is safe to delete. |
+| `workspace_prepare_command` | no | `""` | As in `test-and-heal.yml`: run before the workspace check's record, without `APP_ENV`, to make what the app creates when it first runs. |
 | `generator` | no | `platform` | Planner and generator agents: `platform` (`agents/<framework>/planner.md` and `generator.md`) or `playwright`, Playwright's own planner and generator agents, generated at run time by the project's Playwright (framework `playwright` only), without the platform's rules. For comparing the two; the rest of the run stays the same. See [Playwright's planner and generator](#playwrights-planner-and-generator-generator-playwright). |
 | `claude_code_version` | no | `"2.1.283"` | Version of `@anthropic-ai/claude-code` (engine `claude`). |
 | `opencode_version` | no | `"1.19.5"` | Version of `opencode-ai` (engine `opencode`). Unverified default. |
@@ -1267,7 +1272,8 @@ tool isn't limited by path. So `scripts/check-workspace.sh` compares the workspa
   - It would repair a change silently instead of stopping the job and naming the file.
   - Hashing a large `node_modules/` takes seconds.
 - **An app that writes into the workspace** while the agents work (uploads, a database file, a cache folder of its
-  own) makes the check name those files: list their folders in `scratch_paths`.
+  own, Python bytecode) makes the check name those files. Make what it creates once before the record with
+  `workspace_prepare_command`, and list what it keeps writing in `scratch_paths`; see below.
 - **Limits.** The check stops what an agent can only write, as with the `filename` options. It doesn't stop an
   agent that runs code, and every agent that can write a test and run it (`npx playwright test`) can:
   - That code runs as the runner's user. It can change files outside the workspace that later steps use (Node.js
@@ -1278,6 +1284,36 @@ tool isn't limited by path. So `scripts/check-workspace.sh` compares the workspa
   Only a step with `APP_ENV` in another job, on a fresh runner, would keep it from agent-written code: one that
   gets nothing but the test directory's changes, and only after a human review. That is on the
   [backlog](BACKLOG.md).
+
+#### Scratch paths and `workspace_prepare_command`
+
+Some apps create files in the workspace when they start: a Python app run with `uv run` creates its virtual
+environment, and Python writes `__pycache__/` folders next to every module it imports, inside the environment too;
+an app may keep its database or uploads in a folder of the repository. If that happens while the agents work, the
+check names those files and stops the job. Two inputs handle it without opening a hole:
+
+- **`workspace_prepare_command`** runs after the dependencies are installed and before the record, without
+  `APP_ENV` (e.g. `uv sync`, once for each virtual environment). What it creates is part of the record, so the
+  environment exists in the "before" state, and a file an agent adds to it later (`.venv/bin/evil`) still stops the
+  job.
+- **`scratch_paths`** lists what keeps changing, as patterns: `**/__pycache__` for every bytecode folder, `data` for
+  the folder `data/` at the root, `uploads/`, `**/*.log`. The check doesn't compare their untracked files but
+  deletes them, and with the input set the job deletes them again right before the steps with `APP_ENV`, after the
+  agents' app has stopped. So nothing put there (a `.pyc` that Python would load instead of its source, a planted
+  database) runs with `APP_ENV`. Files git tracks there are kept and still compared. Deleting never reaches into
+  `.git/`, the platform checkout or what the agents write (the test directory, `results/`, `PR_BODY.md`), and the
+  record step refuses a pattern that names nothing in particular (`*`, `**`), climbs out (`..`), or covers one of
+  them as a whole.
+- **Safe to delete:** caches and build output that are made again (`**/__pycache__`, `.pytest_cache`,
+  `.mypy_cache`, `.ruff_cache`, a dev server's cache), logs, and app data that the app recreates when it starts.
+  **Not safe:** dependencies (`node_modules/`, `.venv/`; prepare them instead), generated sources the app can't
+  rebuild in the step, and the app's own files.
+- **Deleted app data must be recreatable.** The steps with `APP_ENV` start from an empty scratch folder: the app must
+  create its database, seed data or upload folder on start, or `app_reset_command`, which runs after the deletion,
+  must rebuild it. The job doesn't delete again between the reset, the app's start and the test run, which would
+  remove what the reset has just made.
+- **Without the inputs nothing changes:** no prepare step runs, and the built-in scratch paths are deleted once, by
+  the check, as before.
 
 ### Residual risks
 

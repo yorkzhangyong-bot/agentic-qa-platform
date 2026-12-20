@@ -28,6 +28,11 @@ jobs:
       # engine: opencode    # default claude; opencode needs one of the provider keys below
       # generator: playwright   # default platform: Playwright's own planner and generator agents (framework playwright), to compare
       # scratch_paths: uploads/   # folders the app writes while the agents work; deleted before the steps with APP_ENV
+      # scratch_paths: |               # patterns too; only what is safe to delete, e.g. a Python app's
+      #   **/__pycache__              # bytecode, and data the app recreates on start
+      #   data
+      # workspace_prepare_command: uv sync   # what the app creates on its first start, made before the
+      #                                      # workspace check's record (no APP_ENV)
     secrets:
       ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
       # DEEPSEEK_API_KEY: ${{ secrets.DEEPSEEK_API_KEY }}
