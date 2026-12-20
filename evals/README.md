@@ -328,6 +328,7 @@ runs spans about 92 to 99%.
 | 2026-12-20 | `90a3b5d` | `1d42595` | the same; app logs on, 2 of 2 | opencode 1.19.5, `deepseek/deepseek-flash` | 34 × 3 | 101/102 (99%, 95–100%) | 0 | 0 | 33/34 | [50604661099](https://github.com/yorkzhangyong-bot/agentic-qa-platform/actions/runs/50604661099) |
 | 2026-12-20 | `90a3b5d` | `1d42595` | the same; app logs off, 1 of 2 | opencode 1.19.5, `deepseek/deepseek-flash` | 34 × 3 | 99/102 (97%, 92–99%) | 0 | 0 | 32/34 | [50603469455](https://github.com/yorkzhangyong-bot/agentic-qa-platform/actions/runs/50603469455) |
 | 2026-12-20 | `90a3b5d` | `1d42595` | the same; app logs off, 2 of 2 | opencode 1.19.5, `deepseek/deepseek-flash` | 34 × 3 | 98/102 (96%, 90–98%) | 0 | 0 | 31/34 | [50605790062](https://github.com/yorkzhangyong-bot/agentic-qa-platform/actions/runs/50605790062) |
+| 2026-12-20 | `39c8e8f` | `1d42595` | the new baseline: 5 repeats by default; T25 accepts `REAL_BUG`, so Accepted 168/170 (99%, 96–100%); snapshots and app logs on | opencode 1.19.5, `deepseek/deepseek-flash` | 34 × 5 | 167/170 (98%, 95–99%) | 0 | 0 | 32/34 | [50657245528](https://github.com/yorkzhangyong-bot/agentic-qa-platform/actions/runs/50657245528) |
 
 The first row used a smaller, easier case set, the 20 seed cases, so it isn't directly comparable with the rows
 after it.
@@ -369,6 +370,8 @@ three without are repeats of one setup. Per case, in runs × repeats (E `ENV`, R
   without (3 of 3 on main). The quiet log may pull it towards `REAL_BUG`; 9 answers each can't tell that from the
   noise above.
 - In all eleven runs, main's included, the only misses among the 31 older cases were T23 and T25.
+- The baseline at 5 repeats (`39c8e8f`) agrees: T23 3/5, T25 4/5 (the fifth `REAL_BUG`, accepted), and every other
+  case 5/5, T32, T33 and T34 included.
 - Earlier on the branch the guidance was in `triage.md`. On `b0a8d33` the agent took T23's quiet log as proof that
   the setup was complete (0/3, [50549039634](https://github.com/yorkzhangyong-bot/agentic-qa-platform/actions/runs/50549039634)); with a sentence that a quiet log is no evidence,
   `eea41e4` got 3/3 ([50551328181](https://github.com/yorkzhangyong-bot/agentic-qa-platform/actions/runs/50551328181)). Without logs, that `triage.md` gave T23 2/3 and 0/3
