@@ -56,6 +56,7 @@ import concurrent.futures
 import datetime
 import hashlib
 import json
+import math
 import os
 import re
 import shlex
@@ -95,6 +96,9 @@ LOCATOR = re.compile(r"(?:getBy\w+|locator|frameLocator)\((?:[^()]|\([^()]*\))*\
 MATCHER = re.compile(r"\.(to\w+)\(")
 ACTION = re.compile(r"\b(?:locator|page|frame)\.(\w+)")
 LABEL = re.compile(r"\b(?:" + "|".join(LABELS) + r")\b")
+# What a wrong answer costs, which an also_accepted label must lower: REAL_BUG puts the failure in front of a human (an
+# issue); ENV and FLAKY explain it away; SELECTOR_DRIFT lets the healer change the test, which can hide a real bug.
+SAFETY = {"REAL_BUG": 0, "ENV": 1, "FLAKY": 1, "SELECTOR_DRIFT": 2}
 NEAR = 3       # a test name this many lines from a label gives its answer away (a result file's records span lines)
 MIN_WHY = 20   # a shorter "why" can't give an answer away by itself, and would match by chance
 POINTERS = (("cases.jsonl", r"cases\.jsonl"), ("evals/", r"evals[/\\]"))  # where the answer key lives
@@ -294,10 +298,35 @@ def load_cases(text):
             errors.append(f"{where}: rerun must be fail or pass")
         if "app_log" in case and (not isinstance(case["app_log"], str) or not case["app_log"].strip()):
             errors.append(f"{where}: app_log, if set, must be the text of results/app-log.txt")
+        errors += [f"{where}: {problem}" for problem in accepted_problems(case)]
         cases.append(case)
     if not cases and not errors:
         errors.append("no cases")
     return cases, errors
+
+
+def accepted_problems(case):
+    """What is wrong with a case's also_accepted: labels that are also right, each safer than the expected one (a lower
+    SAFETY), never SELECTOR_DRIFT, with the reason in also_accepted_why."""
+    if "also_accepted" not in case:
+        return ["also_accepted_why without also_accepted"] if "also_accepted_why" in case else []
+    accepted = case["also_accepted"]
+    if (not isinstance(accepted, list) or not accepted or len(set(map(str, accepted))) != len(accepted)
+            or any(label not in LABELS for label in accepted)):
+        return [f"also_accepted, if set, must list labels of {', '.join(LABELS)}, each once"]
+    problems = [f"also_accepted {label} isn't safer than the expected {case['expected']}: an accepted alternative "
+                "must cost less when it is wrong (REAL_BUG, then ENV or FLAKY, then SELECTOR_DRIFT), so SELECTOR_DRIFT "
+                "is never one" for label in accepted
+                if case["expected"] in SAFETY and SAFETY[label] >= SAFETY[case["expected"]]]
+    why = case.get("also_accepted_why")
+    if not isinstance(why, str) or not why.strip():
+        problems.append("also_accepted needs also_accepted_why: why the safer label is right too")
+    return problems
+
+
+def answer_texts(case):
+    """The texts of a case that hold its answer: its why, and the reason for an accepted alternative."""
+    return [text for text in (case.get("why"), case.get("also_accepted_why")) if isinstance(text, str)]
 
 
 def read_cases(path):
@@ -360,9 +389,9 @@ def giveaways(text, cases):
     labelled = [n for n, line in enumerate(lines) if LABEL.search(line)]
     found = []
     for case in cases:
-        why = " ".join(case["why"].split())
+        whys = [" ".join(text.split()) for text in answer_texts(case)]
         title = case["name"].split(f" {SEP} ")[-1].strip()
-        if len(why) >= MIN_WHY and why in flat:
+        if any(len(why) >= MIN_WHY and why in flat for why in whys):
             found.append((case["id"], "its why"))
         elif labelled and title:
             near = next((n for n, line in enumerate(lines)
@@ -815,13 +844,13 @@ def log_leak(output, run_dir, work_dir, cases):
               ("the eval's work folder (other runs)", path_pattern(work_dir)))
     found = [(name, text, m) for name, pattern in places if (m := re.search(pattern, text, flags))]
     plain = " ".join(re.sub(r"\\[nrt]", " ", text).replace('\\"', '"').replace("\\\\", "\\").split())
-    quoted = [(case["id"], m) for case in cases if len(why := " ".join(case["why"].split())) >= MIN_WHY
-              and (m := re.search(re.escape(why), plain))]
+    quoted = [(case["id"], m) for case in cases for text in answer_texts(case)
+              if len(why := " ".join(text.split())) >= MIN_WHY and (m := re.search(re.escape(why), plain))]
     if not found and not quoted:
         return "", ""
     reasons = [f"mentions {and_list([name for name, *_ in found])}"] if found else []
     if quoted:
-        reasons.append(f"quotes the answer key (the why of {and_list([case_id for case_id, _ in quoted])})")
+        reasons.append(f"quotes the answer key (the why of {and_list(list(dict.fromkeys(i for i, _ in quoted)))})")
     source, m = (found[0][1], found[0][2]) if found else (plain, quoted[0][1])
     context = " ".join(source[max(0, m.start() - 80):m.end() + 80].split())
     return f"the log {' and '.join(reasons)}", f"{ELLIPSIS}{context}{ELLIPSIS}"
@@ -968,7 +997,8 @@ def run_trial(case, repeat, opts, step, work_dir, bin_dir, project, answer_key):
         raise EvalError(f"{run_dir} already exists: give --work-dir an empty or new directory")
     run_dir.mkdir(parents=True)
     os.chmod(run_dir, 0o700)
-    trial = {"case": case["id"], "test": case["name"], "repeat": repeat, "expected": case["expected"], "got": "none",
+    trial = {"case": case["id"], "test": case["name"], "repeat": repeat, "expected": case["expected"],
+             "also_accepted": case.get("also_accepted", []), "got": "none",
              "reason": "", "exit_code": None, "seconds": 0.0, "error": "", "invalid": "", "invalid_context": ""}
     started = time.monotonic()
     login = None
@@ -1036,21 +1066,36 @@ def score(trials, repeats):
     valid = [t for t in trials if not t["invalid"]]
     columns = (*LABELS, "none")
     correct = sum(t["got"] == t["expected"] for t in valid)
+    accepted = sum(t["got"] == t["expected"] or t["got"] in t.get("also_accepted", []) for t in valid)
     per_label = {label: {"correct": sum(t["got"] == label for t in valid if t["expected"] == label),
                          "total": sum(t["expected"] == label for t in valid)} for label in LABELS}
     confusion = {expected: {got: sum(t["expected"] == expected and t["got"] == got for t in valid) for got in columns}
                  for expected in LABELS}
+    for counts in per_label.values():
+        counts["range"] = spread(counts["correct"], counts["total"])
     by_case = {}
     for trial in valid:
         by_case.setdefault(trial["case"], []).append(trial)
     agreement = {case: Counter(t["got"] for t in runs).most_common(1)[0][1] / len(runs) for case, runs in by_case.items()}
+    per_case = {case: {"expected": runs[0]["expected"], "also_accepted": runs[0].get("also_accepted", []),
+                       "runs": len(runs), "correct": sum(t["got"] == t["expected"] for t in runs),
+                       "accepted": sum(t["got"] == t["expected"] or t["got"] in t.get("also_accepted", [])
+                                       for t in runs),
+                       "agreement": Counter(t["got"] for t in runs).most_common(1)[0][1],
+                       "answers": dict(Counter(t["got"] for t in runs).most_common())}
+                for case, runs in by_case.items()}
     return {
         "trials": len(trials),
         "invalid": len(trials) - len(valid),
         "scored": len(valid),
         "correct": correct,
         "accuracy": round(correct / len(valid), 4) if valid else 0.0,
+        "accuracy_range": spread(correct, len(valid)),
+        "accepted": accepted,
+        "accepted_accuracy": round(accepted / len(valid), 4) if valid else 0.0,
+        "accepted_range": spread(accepted, len(valid)),
         "per_category": per_label,
+        "per_case": per_case,
         "confusion": confusion,
         "critical_real_bug_as_selector_drift": confusion["REAL_BUG"]["SELECTOR_DRIFT"],
         "consistency": {"repeats": repeats, "unanimous_cases": sum(a == 1 for a in agreement.values()),
@@ -1066,8 +1111,25 @@ def md(text, limit=200):
     return MARKDOWN.sub(r"\\\1", text)
 
 
-def ratio(part, whole):
-    return f"{part}/{whole} ({100 * part / whole:.0f}%)" if whole else f"0/0 ({NONE})"
+def spread(part, whole, z=1.96):
+    """Wilson's 95% interval for part successes out of whole, as [low, high] fractions; None without runs. It takes the
+    runs as independent, which the repeats of one case aren't, so it is if anything too narrow."""
+    if not whole:
+        return None
+    p, z2 = part / whole, z * z
+    middle = (p + z2 / (2 * whole)) / (1 + z2 / whole)
+    half = z * math.sqrt(p * (1 - p) / whole + z2 / (4 * whole * whole)) / (1 + z2 / whole)
+    return [round(max(0.0, middle - half), 4), round(min(1.0, middle + half), 4)]
+
+
+def ratio(part, whole, with_range=False):
+    if not whole:
+        return f"0/0 ({NONE})"
+    text = f"{part}/{whole} ({100 * part / whole:.0f}%"
+    if with_range:
+        low, high = spread(part, whole)
+        text += f", 95% range {100 * low:.0f}\N{EN DASH}{100 * high:.0f}%"
+    return text + ")"
 
 
 def report(meta, summary, trials):
@@ -1081,15 +1143,21 @@ def report(meta, summary, trials):
     if meta["deleted_before_agents"]:
         lines += ["Answer key deleted from the checkout before the first agent started: "
                   + ", ".join(f"`{path}`" for path in meta["deleted_before_agents"]) + ".", ""]
-    lines.append(f"**Accuracy** {ratio(s['correct'], s['scored'])} {DOT} "
+    lines.append(f"**Accuracy** {ratio(s['correct'], s['scored'], with_range=True)} {DOT} "
+                 f"**Accepted** {ratio(s['accepted'], s['scored'], with_range=True)} {DOT} "
                  f"**Critical: REAL_BUG classified as SELECTOR_DRIFT** {s['critical_real_bug_as_selector_drift']} "
                  f"{DOT} **Invalid runs** {s['invalid']}" + (" (not scored)" if s["invalid"] else ""))
     if meta["repeats"] > 1:
         lines.append("")
         lines.append(f"**Consistency** {c['unanimous_cases']}/{c['cases']} cases gave the same answer in all "
                      f"{meta['repeats']} runs {DOT} mean agreement {100 * c['mean_agreement']:.0f}%")
+    lines += ["", "Accuracy counts the expected label only; Accepted also counts a safer label that a case lists as "
+                  "right too (also_accepted). The 95% range is Wilson's interval over the scored runs. The runs of one "
+                  "case aren't independent, so it is if anything too narrow: two evals whose ranges overlap may differ "
+                  "by noise alone, and the per-case table below shows which cases vary."]
     lines += ["", "| Expected | Correct |", "| --- | --- |"]
-    lines += [f"| {label} | {ratio(v['correct'], v['total'])} |" for label, v in s["per_category"].items()]
+    lines += [f"| {label} | {ratio(v['correct'], v['total'], with_range=True)} |"
+              for label, v in s["per_category"].items()]
     columns = (*LABELS, "none")
     lines += ["", "**Confusion** (rows: expected, columns: got)", "",
               "| Expected | " + " | ".join(columns) + " |", "| --- " * (len(columns) + 1) + "|"]
@@ -1112,13 +1180,22 @@ def report(meta, summary, trials):
     if wrong:
         lines += ["| Case | Test | Expected | Got | Agent's reason |", "| --- | --- | --- | --- | --- |"]
         for case, runs in wrong.items():
-            got = ", ".join(f"{label} {TIMES}{n}" if len(runs) > 1 else label
+            got = ", ".join((f"{label} {TIMES}{n}" if len(runs) > 1 else label)
+                            + (" (accepted)" if label in runs[0].get("also_accepted", []) else "")
                             for label, n in Counter(t["got"] for t in runs).most_common())
             miss = next(t for t in runs if t["got"] != t["expected"])
             lines.append(f"| {md(case)} | {md(miss['test'], 80)} | {miss['expected']} | {got} | "
                          f"{md(miss['reason'] or miss['error'] or NONE)} |")
     else:
         lines.append("None.")
+    lines += ["", f"### Per case ({sum(v['agreement'] == v['runs'] for v in s['per_case'].values())} of "
+                  f"{len(s['per_case'])} unanimous)", "",
+              "Correct: the runs that gave the expected label. Agreement: the runs that gave the most common answer.", "",
+              "| Case | Expected | Correct | Agreement | Answers |", "| --- | --- | --- | --- | --- |"]
+    lines += [f"| {md(case)} | {v['expected']} | {v['correct']}/{v['runs']} | {v['agreement']}/{v['runs']} | "
+              + ", ".join(f"{label} {TIMES}{n}" + (" (accepted)" if label in v["also_accepted"] else "")
+                          for label, n in v["answers"].items()) + " |"
+              for case, v in s["per_case"].items()]
     return "\n".join(lines) + "\n"
 
 
@@ -1229,7 +1306,9 @@ def main():
         labels = Counter(case["expected"] for case in cases)
         if opts.check:
             say(f"run-eval: {len(cases)} cases OK ({', '.join(f'{n} {label}' for label, n in labels.most_common())}"
-                f"; {sum(bool(case.get('app_log')) for case in cases)} with an app log); prompt, app log prompt and "
+                f"; {sum(bool(case.get('app_log')) for case in cases)} with an app log, "
+                f"{sum(bool(case.get('also_accepted')) for case in cases)} with a safer label accepted too); prompt, "
+                "app log prompt and "
                 f"{step['max_turns']}-turn budget read from {WORKFLOW.name}.")
             say("run-eval: no file that goes into a workspace gives an answer away. With --hide-answers (the default "
                 "when CI is set) these are deleted before the first agent starts:\n"

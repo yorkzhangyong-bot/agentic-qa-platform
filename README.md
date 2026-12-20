@@ -1578,14 +1578,17 @@ These are **not** detected by the scripts and must be checked by the reviewer (t
     `publish` runs against a stub `gh` (new issues, a comment on an open issue, failed `gh` calls, missing and
     stray reports) and must always exit 0;
   - `evals/triage/run-eval.py`: `--check` must accept the cases and reject a workspace file that gives an answer
-    away. Runs with a stub engine must report the expected scores, mark a run that reads the answer key as
-    invalid, and say why an agent wrote no `triage.json`. Each run must get its own folder, and a case's runs
-    must not overlap. Each case's `error-context.md` files must be built as Playwright writes them, in the folder
-    Playwright names, and only with `--snapshots`. A case's app log must reach its workspace as
-    `results/app-log.txt`, with the sentence the triage step adds to the prompt, only with `--app-logs`; an app log
-    that gives an answer away, and a triage step that no longer adds that sentence as the eval expects, must be
-    refused. On a scratch clone, hide mode must delete all of `evals/` and the rest of the answer key before the
-    agent looks for it, and must keep a `.git` that holds uncommitted work;
+    away. Runs with a stub engine must report the expected scores, with the accuracy's 95% range (Wilson's
+    interval), an Accepted count beside it, and each case's agreement, mark a run that reads the answer key as
+    invalid, and say why an agent wrote no `triage.json`. `eval-triage.yml` must run 5 repeats by default.
+    `--check` must refuse an `also_accepted` label that isn't safer than the expected one (`SELECTOR_DRIFT` never
+    is), a list that isn't labels, and one without its reason, and accept a safer one. Each run must get its own
+    folder, and a case's runs must not overlap. Each case's `error-context.md` files must be built as Playwright
+    writes them, in the folder Playwright names, and only with `--snapshots`. A case's app log must reach its
+    workspace as `results/app-log.txt`, with the sentence the triage step adds to the prompt, only with `--app-logs`;
+    an app log that gives an answer away, and a triage step that no longer adds that sentence as the eval expects,
+    must be refused. On a scratch clone, hide mode must delete all of `evals/` and the rest of the answer key
+    before the agent looks for it, and must keep a `.git` that holds uncommitted work;
   - `check-triage.sh`: a triage file that classifies the failures must pass; nothing to triage, or a triage file
     that is missing, empty, broken or classifies none of the failures, must fail with its reason;
   - `locator-check.sh` (`tests/locator-check/`), each on a git history of healed tests, a failing run and recorded

@@ -182,6 +182,30 @@ answer away.
 | `why` | why that label is right, for humans only |
 | `rerun` | optional: `fail` (default) or `pass`, what a re-run by the agent shows |
 | `app_log` | optional: the app's own output, the text of `results/app-log.txt` as `scripts/app-log.sh` writes it for this failure |
+| `also_accepted` | optional: labels that are right too, each safer than `expected` (see below) |
+| `also_accepted_why` | with `also_accepted`, required: why that safer label is right too, for humans only, like `why` |
+
+**Safer labels accepted too (`also_accepted`).** Some cases sit where the triage agent's own rules give two answers.
+Such a case may list a second label that counts in the report's **Accepted** count, never in its **Accuracy**,
+which stays strict. The rule:
+- **Only a safer label.** A wrong answer costs more the more the pipeline does with it: `REAL_BUG` puts the failure
+  in front of a human (an issue); `ENV` and `FLAKY` explain it away; `SELECTOR_DRIFT` lets the healer change the
+  test, which can hide a real bug. An accepted label must cost less than the expected one, so `SELECTOR_DRIFT` is
+  never an alternative (to `REAL_BUG`, `ENV` or `FLAKY`), nothing is accepted beside `REAL_BUG`, and neither `ENV` nor
+  `FLAKY` stands in for the other.
+- **With its reason** in `also_accepted_why`: which of the agent's rules make the safer label right too. Like `why`,
+  it never reaches a workspace, and a file or a log that quotes it gives the answer away.
+- **Not to hide noise or a weak prompt.** Accept a label only when the case's evidence can't decide between the two
+  under the agent's rules, not because the agent misses the case.
+
+`--check` refuses an `also_accepted` that isn't safer, isn't a list of labels, or comes without its reason.
+`tests/run-tests.sh` checks that.
+
+**T25** is the one such case: a test id that now sits on a recommendation card's price. Its expected label is
+`SELECTOR_DRIFT` (the product's own price is on the page and right), and `REAL_BUG` is accepted too. Rule 3 says that
+a failed value assertion with the element found is `REAL_BUG`. Nothing in the workspace proves that the test id was
+ever on the product's price, as page snapshots show no attributes. In eleven runs of 3 repeats it got 20
+`SELECTOR_DRIFT` and 13 `REAL_BUG` answers on the same input, each `REAL_BUG` citing rule 3.
 
 To add a case, add its line and make sure `triage/project/` has the test, so the failing step exists. Without the
 test file, the workspace gets a stub test, and `--check` warns. For a real failure from a consumer run, take it from
@@ -199,13 +223,14 @@ that run's `results/failures.json`:
 | `engine` | `claude` | `claude` or `opencode` |
 | `opencode_model` | `deepseek/deepseek-flash` | `provider/model` for OpenCode |
 | `claude_model` | empty | model for Claude Code (`ANTHROPIC_MODEL`); empty uses its default |
-| `repeats` | `1` | runs per case; `3` measures consistency |
+| `repeats` | `5` | runs per case: each case's agreement and the accuracy's 95% range show the noise; fewer runs cost less and show less |
 | `snapshots` | on | give each case its `error-context.md` files; off measures triage without page snapshots |
 | `app_logs` | on | give each case that has one its app log and the prompt sentence that names it; off measures triage without them |
 
 The engine's key must be a secret of this repository: `ANTHROPIC_API_KEY`, or `DEEPSEEK_API_KEY`. For other OpenCode
 providers, use `OPENROUTER_API_KEY` or `OPENAI_API_KEY`. Every case is one agent run of up to 15 turns, 4 at a time,
-so 34 cases cost 34 triage runs per repeat.
+so 34 cases cost 34 triage runs per repeat, 170 with the default 5. With `deepseek/deepseek-flash` such an eval takes
+about half an hour.
 
 **Locally**, with the engine CLI installed and either logged in or its key set:
 
@@ -217,7 +242,7 @@ python3 evals/triage/run-eval.py --dry-run    # also build every workspace, with
 ```
 
 Other options:
-- `--repeats`;
+- `--repeats` (default 1 locally; the workflow's default is 5);
 - `--jobs` (default 4);
 - `--max-turns`;
 - `--timeout` (seconds per run, default 1200);
@@ -231,10 +256,14 @@ Other options:
 ### Output
 
 The report is printed and added to the job summary. It shows:
-- **Accuracy:** correct runs out of all scored runs.
+- **Accuracy:** correct runs out of all scored runs, with a 95% range: Wilson's interval for that proportion. It
+  takes the runs as independent, which the repeats of one case aren't, so it is if anything too narrow. Two evals
+  whose ranges overlap may differ by noise alone; compare their per-case tables too.
+- **Accepted:** beside the accuracy, the runs that gave the expected label or one the case lists in
+  `also_accepted`, with its range. The per-case table and the wrong answers mark such answers "(accepted)".
 - **Invalid runs:** how many runs went for the answer key. They are not scored, and the **Invalid runs** table
   lists each one with what its log showed.
-- **Per-category accuracy:** the same for each expected label.
+- **Per-category accuracy:** the same for each expected label, with its range.
 - **Confusion table:** expected labels (rows) against the agent's answers (columns). "none" counts runs without a
   valid answer.
 - **Critical count:** `REAL_BUG` classified as `SELECTOR_DRIFT`. Each one sends a real bug to the healer, which could
@@ -248,9 +277,14 @@ The report is printed and added to the job summary. It shows:
   - a permission request the engine rejected, after which OpenCode stops;
   - a `triage.json` written, or attempted, somewhere else;
   - otherwise, the agent's last message.
+- **Per case:** every case with its expected label, how many runs gave it (correct, e.g. 4/5), how many gave the
+  most common answer (agreement, e.g. 4/5 also for four `REAL_BUG` and one `ENV`), and every answer with its count.
+  A case below full agreement is where the noise sits; one that is unanimous but wrong is a steady miss.
 
 `triage/results/<date>-<engine>-<model>.json` holds the same numbers (`summary.scored` and `summary.invalid` count
-the runs) and every run: case, answer, reason, exit code, seconds, and `invalid` with `invalid_context` for an
+the runs; `summary.accuracy_range` and each category's `range` are the 95% ranges, as fractions; `summary.accepted`,
+`summary.accepted_accuracy` and `summary.accepted_range` count the accepted labels too; `summary.per_case` has each
+case's runs, correct and accepted runs, agreement and answers) and every run: case, answer, reason, exit code, seconds, and `invalid` with `invalid_context` for an
 invalid run. It also records what's needed to compare scores over time:
 - `model` and `engine_version`;
 - `triage_md.blob`: the git object id of `agents/common/triage.md` as tested. The same text always has the same id.
@@ -275,24 +309,26 @@ clone of the repository, never on the checkout itself. Neither calls a model API
 
 ### Results history
 
-One row per eval run, oldest first. The numbers are the ones described in [Output](#output). Consistency needs more
-than one run per case.
+One row per eval run, oldest first. The numbers are the ones described in [Output](#output), the 95% range computed
+from each row's counts. Consistency needs more than one run per case. Rows of 3 repeats have wide ranges: 97% of 102
+runs spans about 92 to 99%.
 
-| Date | Platform commit | `triage.md` commit | What changed | Engine and model | Cases × repeats | Accuracy | Critical count | Invalid runs | Consistency | Actions run |
+| Date | Platform commit | `triage.md` commit | What changed | Engine and model | Cases × repeats | Accuracy (95% range) | Critical count | Invalid runs | Consistency | Actions run |
 |---|---|---|---|---|---|---|---|---|---|---|
-| 2026-11-10 | `7733701` | `36a02d1` | first 20-case set after permission and isolation fixes | opencode 1.19.5, `deepseek/deepseek-flash` | 20 × 1 | 20/20 (100%) | 0 | 0 | — | [42804483276](https://github.com/yorkzhangyong-bot/agentic-qa-platform/actions/runs/42804483276) |
-| 2026-11-10 | `22990d6` | `36a02d1` | 31 cases: added real Kestrel and tricky cases | opencode 1.19.5, `deepseek/deepseek-flash` | 31 × 3 | 84/90 (93%) | 0 | 3 | 27/31 | [42813980294](https://github.com/yorkzhangyong-bot/agentic-qa-platform/actions/runs/42813980294) |
-| 2026-11-10 | `6d66802` | `6d66802` | agents continue after denied paths; FLAKY and ENV triage rules | opencode 1.19.5, `deepseek/deepseek-flash` | 31 × 3 | 90/93 (97%) | 0 | 0 | 31/31 | [42830002351](https://github.com/yorkzhangyong-bot/agentic-qa-platform/actions/runs/42830002351) |
-| 2026-11-10 | `743be99` | `743be99` | Playwright's error-context.md for each attempt, a page snapshot in 4 cases; snapshots on | opencode 1.19.5, `deepseek/deepseek-flash` | 31 × 3 | 89/93 (96%) | 0 | 0 | 30/31 | [42851132289](https://github.com/yorkzhangyong-bot/agentic-qa-platform/actions/runs/42851132289) |
-| 2026-11-10 | `743be99` | `743be99` | the same, snapshots off | opencode 1.19.5, `deepseek/deepseek-flash` | 31 × 3 | 87/93 (94%) | 0 | 0 | 31/31 | [42854283500](https://github.com/yorkzhangyong-bot/agentic-qa-platform/actions/runs/42854283500) |
-| 2026-11-10 | `1d42595` | `1d42595` | a page snapshot for every case whose page had loaded; a missing snapshot is no evidence; snapshots on | opencode 1.19.5, `deepseek/deepseek-flash` | 31 × 3 | 90/93 (97%) | 0 | 0 | 31/31 | [42861690940](https://github.com/yorkzhangyong-bot/agentic-qa-platform/actions/runs/42861690940) |
-| 2026-12-19 | `7cc040c` | `1d42595` | main before the app's output for triage; snapshots on | opencode 1.19.5, `deepseek/deepseek-flash` | 31 × 3 | 93/93 (100%) | 0 | 0 | 31/31 | [50544772580](https://github.com/yorkzhangyong-bot/agentic-qa-platform/actions/runs/50544772580) |
-| 2026-12-20 | `190521e` | `1d42595` | 34 cases: T21–T23 with Kestrel's real app output, T32–T34 new; the triage prompt's note on the app's output (`triage.md` as on main); snapshots and app logs on | opencode 1.19.5, `deepseek/deepseek-flash` | 34 × 3 | 99/102 (97%) | 0 | 0 | 32/34 | [50599456767](https://github.com/yorkzhangyong-bot/agentic-qa-platform/actions/runs/50599456767) |
-| 2026-12-20 | `190521e` | `1d42595` | the same, app logs off | opencode 1.19.5, `deepseek/deepseek-flash` | 34 × 3 | 100/102 (98%) | 0 | 0 | 33/34 | [50599468806](https://github.com/yorkzhangyong-bot/agentic-qa-platform/actions/runs/50599468806) |
-| 2026-12-20 | `90a3b5d` | `1d42595` | `triage_app_logs` opt-in (a case with an app log stands for a run with it on), the same note; app logs on, 1 of 2 | opencode 1.19.5, `deepseek/deepseek-flash` | 34 × 3 | 99/102 (97%) | 0 | 0 | 32/34 | [50603431686](https://github.com/yorkzhangyong-bot/agentic-qa-platform/actions/runs/50603431686) |
-| 2026-12-20 | `90a3b5d` | `1d42595` | the same; app logs on, 2 of 2 | opencode 1.19.5, `deepseek/deepseek-flash` | 34 × 3 | 101/102 (99%) | 0 | 0 | 33/34 | [50604661099](https://github.com/yorkzhangyong-bot/agentic-qa-platform/actions/runs/50604661099) |
-| 2026-12-20 | `90a3b5d` | `1d42595` | the same; app logs off, 1 of 2 | opencode 1.19.5, `deepseek/deepseek-flash` | 34 × 3 | 99/102 (97%) | 0 | 0 | 32/34 | [50603469455](https://github.com/yorkzhangyong-bot/agentic-qa-platform/actions/runs/50603469455) |
-| 2026-12-20 | `90a3b5d` | `1d42595` | the same; app logs off, 2 of 2 | opencode 1.19.5, `deepseek/deepseek-flash` | 34 × 3 | 98/102 (96%) | 0 | 0 | 31/34 | [50605790062](https://github.com/yorkzhangyong-bot/agentic-qa-platform/actions/runs/50605790062) |
+| 2026-11-10 | `7733701` | `36a02d1` | first 20-case set after permission and isolation fixes | opencode 1.19.5, `deepseek/deepseek-flash` | 20 × 1 | 20/20 (100%, 84–100%) | 0 | 0 | — | [42804483276](https://github.com/yorkzhangyong-bot/agentic-qa-platform/actions/runs/42804483276) |
+| 2026-11-10 | `22990d6` | `36a02d1` | 31 cases: added real Kestrel and tricky cases | opencode 1.19.5, `deepseek/deepseek-flash` | 31 × 3 | 84/90 (93%, 86–97%) | 0 | 3 | 27/31 | [42813980294](https://github.com/yorkzhangyong-bot/agentic-qa-platform/actions/runs/42813980294) |
+| 2026-11-10 | `6d66802` | `6d66802` | agents continue after denied paths; FLAKY and ENV triage rules | opencode 1.19.5, `deepseek/deepseek-flash` | 31 × 3 | 90/93 (97%, 91–99%) | 0 | 0 | 31/31 | [42830002351](https://github.com/yorkzhangyong-bot/agentic-qa-platform/actions/runs/42830002351) |
+| 2026-11-10 | `743be99` | `743be99` | Playwright's error-context.md for each attempt, a page snapshot in 4 cases; snapshots on | opencode 1.19.5, `deepseek/deepseek-flash` | 31 × 3 | 89/93 (96%, 89–98%) | 0 | 0 | 30/31 | [42851132289](https://github.com/yorkzhangyong-bot/agentic-qa-platform/actions/runs/42851132289) |
+| 2026-11-10 | `743be99` | `743be99` | the same, snapshots off | opencode 1.19.5, `deepseek/deepseek-flash` | 31 × 3 | 87/93 (94%, 87–97%) | 0 | 0 | 31/31 | [42854283500](https://github.com/yorkzhangyong-bot/agentic-qa-platform/actions/runs/42854283500) |
+| 2026-11-10 | `1d42595` | `1d42595` | a page snapshot for every case whose page had loaded; a missing snapshot is no evidence; snapshots on | opencode 1.19.5, `deepseek/deepseek-flash` | 31 × 3 | 90/93 (97%, 91–99%) | 0 | 0 | 31/31 | [42861690940](https://github.com/yorkzhangyong-bot/agentic-qa-platform/actions/runs/42861690940) |
+| 2026-12-19 | `7cc040c` | `1d42595` | main before the app's output for triage; snapshots on | opencode 1.19.5, `deepseek/deepseek-flash` | 31 × 3 | 93/93 (100%, 96–100%) | 0 | 0 | 31/31 | [50544772580](https://github.com/yorkzhangyong-bot/agentic-qa-platform/actions/runs/50544772580) |
+| 2026-12-20 | `190521e` | `1d42595` | 34 cases: T21–T23 with Kestrel's real app output, T32–T34 new; the triage prompt's note on the app's output (`triage.md` as on main); snapshots and app logs on | opencode 1.19.5, `deepseek/deepseek-flash` | 34 × 3 | 99/102 (97%, 92–99%) | 0 | 0 | 32/34 | [50599456767](https://github.com/yorkzhangyong-bot/agentic-qa-platform/actions/runs/50599456767) |
+| 2026-12-20 | `190521e` | `1d42595` | the same, app logs off | opencode 1.19.5, `deepseek/deepseek-flash` | 34 × 3 | 100/102 (98%, 93–99%) | 0 | 0 | 33/34 | [50599468806](https://github.com/yorkzhangyong-bot/agentic-qa-platform/actions/runs/50599468806) |
+| 2026-12-20 | `90a3b5d` | `1d42595` | `triage_app_logs` opt-in (a case with an app log stands for a run with it on), the same note; app logs on, 1 of 2 | opencode 1.19.5, `deepseek/deepseek-flash` | 34 × 3 | 99/102 (97%, 92–99%) | 0 | 0 | 32/34 | [50603431686](https://github.com/yorkzhangyong-bot/agentic-qa-platform/actions/runs/50603431686) |
+| 2026-12-20 | `90a3b5d` | `1d42595` | the same; app logs on, 2 of 2 | opencode 1.19.5, `deepseek/deepseek-flash` | 34 × 3 | 101/102 (99%, 95–100%) | 0 | 0 | 33/34 | [50604661099](https://github.com/yorkzhangyong-bot/agentic-qa-platform/actions/runs/50604661099) |
+| 2026-12-20 | `90a3b5d` | `1d42595` | the same; app logs off, 1 of 2 | opencode 1.19.5, `deepseek/deepseek-flash` | 34 × 3 | 99/102 (97%, 92–99%) | 0 | 0 | 32/34 | [50603469455](https://github.com/yorkzhangyong-bot/agentic-qa-platform/actions/runs/50603469455) |
+| 2026-12-20 | `90a3b5d` | `1d42595` | the same; app logs off, 2 of 2 | opencode 1.19.5, `deepseek/deepseek-flash` | 34 × 3 | 98/102 (96%, 90–98%) | 0 | 0 | 31/34 | [50605790062](https://github.com/yorkzhangyong-bot/agentic-qa-platform/actions/runs/50605790062) |
+| 2026-12-20 | `39c8e8f` | `1d42595` | the new baseline: 5 repeats by default; T25 accepts `REAL_BUG`, so Accepted 168/170 (99%, 96–100%); snapshots and app logs on | opencode 1.19.5, `deepseek/deepseek-flash` | 34 × 5 | 167/170 (98%, 95–99%) | 0 | 0 | 32/34 | [50657245528](https://github.com/yorkzhangyong-bot/agentic-qa-platform/actions/runs/50657245528) |
 
 The first row used a smaller, easier case set, the 20 seed cases, so it isn't directly comparable with the rows
 after it.
@@ -334,6 +370,8 @@ three without are repeats of one setup. Per case, in runs × repeats (E `ENV`, R
   without (3 of 3 on main). The quiet log may pull it towards `REAL_BUG`; 9 answers each can't tell that from the
   noise above.
 - In all eleven runs, main's included, the only misses among the 31 older cases were T23 and T25.
+- The baseline at 5 repeats (`39c8e8f`) agrees: T23 3/5, T25 4/5 (the fifth `REAL_BUG`, accepted), and every other
+  case 5/5, T32, T33 and T34 included.
 - Earlier on the branch the guidance was in `triage.md`. On `b0a8d33` the agent took T23's quiet log as proof that
   the setup was complete (0/3, [50549039634](https://github.com/yorkzhangyong-bot/agentic-qa-platform/actions/runs/50549039634)); with a sentence that a quiet log is no evidence,
   `eea41e4` got 3/3 ([50551328181](https://github.com/yorkzhangyong-bot/agentic-qa-platform/actions/runs/50551328181)). Without logs, that `triage.md` gave T23 2/3 and 0/3

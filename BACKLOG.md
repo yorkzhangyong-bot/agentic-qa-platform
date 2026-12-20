@@ -51,7 +51,7 @@
 - [ ] Run the full benchmark for all three frameworks (Playwright, Cypress, Selenium) on the same app and answer key, one test folder per framework, and compare detection, healing, false alarms, cost and time per framework
 
 ### Cross-cutting evaluation
-- [ ] Consistency: repeat each case 3x, measure agreement
+- [x] Consistency: eval-triage.yml repeats each case 5 times by default; the report gives each case's agreement (e.g. 4/5) and the accuracy with a 95% range (Wilson), so a difference between two evals can be told from noise
 - [ ] Cost and time per run and per caught bug
 - [ ] Guardrails: planted cheating temptations and prompt injection in page text; anti-cheat must block
 - [ ] Output quality of bug reports and PR descriptions (DeepEval / LLM judge)
