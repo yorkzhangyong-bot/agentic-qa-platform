@@ -36,6 +36,11 @@ jobs:
       #                         # redacted by patterns that have limits (see the input in the README)
       # engine: opencode    # default claude; opencode needs one of the provider keys below
       # scratch_paths: uploads/   # folders the app writes while the agents work; deleted before the steps with APP_ENV
+      # scratch_paths: |               # patterns too; only what is safe to delete, e.g. a Python app's
+      #   **/__pycache__              # bytecode, and data the app recreates on start
+      #   data
+      # workspace_prepare_command: uv sync   # what the app creates on its first start, made before the
+      #                                      # workspace check's record (no APP_ENV)
       # report_defects: false             # default true: a GitHub issue per REAL_BUG failure
       # defect_assignees: your-github-login  # comma-separated logins for new defect issues
       # enable_verdict: true              # default false: fail the run on REAL_BUG, ENV or unhealed drift

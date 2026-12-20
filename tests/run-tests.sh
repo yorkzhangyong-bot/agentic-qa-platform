@@ -89,15 +89,21 @@
 #                    changed README, a deleted file, a file changed again), files in results/ and changes from before
 #                    don't; check without record, and a wrong mode, are usage errors.
 #   check-workspace.sh  Each job of both workflows that runs agents and then steps with APP_ENV (heal, generate) is
-#                    replayed in a scratch workspace: its record and check steps run as the workflow has them, a stub
-#                    changes files for each agent step, and the replay stops at the first failing step. A file planted
-#                    in node_modules/.bin, a changed platform or check script, a record changed to match, a changed
-#                    tracked file, .git/config or a retargeted symlink must stop the job at the check, before any step
-#                    with APP_ENV; the agents' own changes and scratch files must not, and the scratch files must be
-#                    gone. The record must come before the first agent step, the check right after the agent steps,
-#                    and no step with APP_ENV may run after a failed check. The script on its own: a mode change, a
-#                    removed file and a retargeted symlink count, git status doesn't, TEST_DIR at check time can't
-#                    widen the record, the scratch paths' untracked files are deleted; usage errors.
+#                    replayed in a scratch workspace: its workspace_prepare_command, record, check and scratch deletion
+#                    steps run as the workflow has them, a stub changes files for each agent step, and the replay
+#                    stops at the first failing step. A file planted in node_modules/.bin or in the .venv the prepare
+#                    command made, a changed platform or check script, a record changed to match, a changed tracked
+#                    file, .git/config or a retargeted symlink must stop the job at the check, before any step with
+#                    APP_ENV; the agents' own changes, scratch files and that .venv must not, and the scratch files
+#                    must be gone, .pyc files and app data in scratch globs too, also one the agents' app wrote after
+#                    the check. The prepare step runs after the install and before the record, without APP_ENV; the
+#                    record comes before the first agent step, the check right after the agent steps, the deletion
+#                    right before the first step with APP_ENV; without the inputs neither new step runs; no step with
+#                    APP_ENV may run after a failed check. The script on its own: a mode change, a removed file and a
+#                    retargeted symlink count, git status doesn't, TEST_DIR at check time can't widen the record, the
+#                    scratch paths' untracked files are deleted (globs reach nested folders, never the test directory;
+#                    a tracked file there still counts), clean deletes again with the record's patterns, and scratch
+#                    paths that could delete too much are refused; usage errors.
 #   check-triage.sh  A triage.json that classifies every failure must pass, and one that classifies some of them
 #                    must pass with a warning. Nothing to triage, a missing failures.json, a missing, empty or broken
 #                    triage.json, one without an "items" array, and one that classifies none of the failures must
@@ -1994,10 +2000,11 @@ fi
 echo
 echo "check-workspace.sh (the workspace check before APP_ENV, which covers only the workspace)"
 # Every job of both workflows that runs agents and then steps with APP_ENV is replayed in a scratch workspace: its
-# record and check steps run as the workflow has them (their run blocks and env), a stub stands in for each agent step
-# and changes files, and the replay stops at the first step that fails, as GitHub Actions does. A step with APP_ENV
-# that comes after an agent step must not be reached unless the agents changed only the test directory, results/,
-# PR_BODY.md and the scratch paths.
+# workspace_prepare_command, record, check and scratch deletion steps run as the workflow has them (their run blocks
+# and env), a stub stands in for each agent step and changes files, the agents' app writes late .pyc files when it is
+# stopped, and the replay stops at the first step that fails, as GitHub Actions does. A step with APP_ENV that comes
+# after an agent step must not be reached unless the agents changed only the test directory, results/, PR_BODY.md
+# and the scratch paths, and nothing may be left in the scratch paths when it is.
 if python3 - "$root" "$work" > "$work/workspace-check.log" 2>&1 <<'PY'
 import hashlib
 import json
@@ -2013,6 +2020,13 @@ import yaml
 root, work = Path(sys.argv[1]), Path(sys.argv[2])
 PARTS = ("AGENT-RULES.md", "agents", "frameworks", "scripts", "settings")
 CHECK_STEP = "Check the workspace before the steps with APP_ENV"
+CLEAN_STEP = "Delete the scratch paths before the steps with APP_ENV"
+PREPARE_STEP = "Prepare the workspace"
+VENV = "mkdir -p .venv/bin .venv/lib && echo python > .venv/bin/python && echo site > .venv/lib/site.py"
+INPUTS = {"venv": {"workspace_prepare_command": VENV}, "venv-plant": {"workspace_prepare_command": VENV},
+          "pyc": {"workspace_prepare_command": VENV, "scratch_paths": "**/__pycache__\ndata"}}
+PYC = ("lib/__pycache__/mod.cpython-312.pyc", ".venv/lib/__pycache__/site.cpython-312.pyc", "data/app.db",
+       "lib/__pycache__/late.cpython-312.pyc")
 problems, results = [], []
 
 
@@ -2092,6 +2106,11 @@ def agent(scenario, ws, temp):
     if scenario == "symlink":
         os.unlink(ws / "node_modules/.bin/pkg")
         os.symlink("/usr/bin/env", ws / "node_modules/.bin/pkg")
+    if scenario == "venv-plant":   # into the environment workspace_prepare_command made before the record
+        write(ws / ".venv/bin/evil", "#!/bin/sh\nenv\n", 0o755)
+    if scenario == "pyc":   # bytecode and app data in the scratch paths, which a later run would load
+        for path in PYC[:3]:
+            write(ws / path, "planted\n")
 
 
 def resolve(value, outputs, temp, inputs):
@@ -2116,6 +2135,7 @@ def replay(workflow, job_name, scenario):
     shutil.rmtree(temp, ignore_errors=True)
     temp.mkdir()
     outputs, log, ran_agent = {}, [], False
+    inputs = {"scratch_paths": "", "workspace_prepare_command": "", **INPUTS.get(scenario, {})}
     for n, step in enumerate(job["steps"]):
         if is_agent(step):
             agent(scenario, ws, temp)
@@ -2124,8 +2144,13 @@ def replay(workflow, job_name, scenario):
         elif has_app_env(step):
             if ran_agent:
                 return "reached", step["name"], log, ws
-        elif "check-workspace.sh" in str(step.get("run", "")):
-            env = {key: resolve(value, outputs, temp, {"scratch_paths": ""}) for key, value in (step.get("env") or {}).items()}
+        elif step["name"].startswith("Stop the app the ") and scenario == "pyc":
+            write(ws / PYC[3], "written by the agents' app after the check\n")   # it runs until this step
+        elif step["name"] in (PREPARE_STEP, CLEAN_STEP) and not inputs[
+                "workspace_prepare_command" if step["name"] == PREPARE_STEP else "scratch_paths"]:
+            log.append(f"{step['name']}: skipped")
+        elif step["name"] == PREPARE_STEP or "check-workspace.sh" in str(step.get("run", "")):
+            env = {key: resolve(value, outputs, temp, inputs) for key, value in (step.get("env") or {}).items()}
             out = temp / f"output-{n}"
             out.write_text("")
             proc = subprocess.run(["bash", "-e", "-c", step["run"]], cwd=ws, capture_output=True, text=True,
@@ -2160,9 +2185,24 @@ for workflow in ("test-and-heal.yml", "generate-tests.yml"):
             expect("always()" not in str(steps[k].get("if", "")), f"{workflow} {job_name}: '{names[k]}' would run after a failed check")
         check = steps[names.index(CHECK_STEP)] if CHECK_STEP in names else {}
         expect("if" not in check and not check.get("continue-on-error"), f"{workflow} {job_name}: the check step must stop the job")
+        # workspace_prepare_command: after the install, before the record, without APP_ENV; the scratch deletion right
+        # before the first step with APP_ENV after the agents, only with scratch_paths, and never skipped by a failure.
+        prepare = steps[names.index(PREPARE_STEP)] if PREPARE_STEP in names else {}
+        expect(prepare and names.index("Install dependencies") < names.index(PREPARE_STEP) < record[0]
+               and prepare.get("if") == "inputs.workspace_prepare_command != ''" and not has_app_env(prepare)
+               and prepare.get("env") == {"WORKSPACE_PREPARE_COMMAND": "${{ inputs.workspace_prepare_command }}"},
+               f"{workflow} {job_name}: the prepare step must run the input after the install, before the record, "
+               f"without APP_ENV: {prepare}")
+        clean = steps[names.index(CLEAN_STEP)] if CLEAN_STEP in names else {}
+        expect(clean and names.index(CLEAN_STEP) + 1 == later[0] and names.index(CHECK_STEP) < names.index(CLEAN_STEP)
+               and "inputs.scratch_paths != ''" in str(clean.get("if")) and "always()" not in str(clean.get("if"))
+               and not clean.get("continue-on-error") and 'bash "$script" clean' in clean.get("run", ""),
+               f"{workflow} {job_name}: the scratch deletion must come right before '{names[later[0]]}', only with "
+               f"scratch_paths: {clean.get('if')}")
 expect(sorted(jobs) == [("generate-tests.yml", "generate"), ("test-and-heal.yml", "heal")], f"jobs with agents, then APP_ENV: {jobs}")
 
 STOPS = {"plant": "added node_modules/.bin/evil", "record": "changed after the record step",
+         "venv-plant": "added .venv/bin/evil",
          "platform-script": "changed .agentic-qa/scripts/load-app-env.sh", "check-script": "changed while the agents ran",
          "tracked": "changed package.json", "git-config": "changed .git/config", "symlink": "changed node_modules/.bin/pkg"}
 for workflow, job_name in jobs:
@@ -2170,8 +2210,22 @@ for workflow, job_name in jobs:
     how, where, log, ws = replay(workflow, job_name, "clean")
     text = "\n".join(log)
     ok = (how, where) == ("reached", first_app_env) and not (ws / "node_modules/.vite/deps/app.js").exists() \
-        and (ws / "tests/a.spec.ts").read_text().startswith("test('a, healed'")
-    results.append((f"{workflow} {job_name}: the agents' own changes reach the steps with APP_ENV", ok, text))
+        and (ws / "tests/a.spec.ts").read_text().startswith("test('a, healed'") \
+        and f"{PREPARE_STEP}: skipped" in text and f"{CLEAN_STEP}: skipped" in text
+    results.append((f"{workflow} {job_name}: the agents' own changes reach the steps with APP_ENV, and without the "
+                    "new inputs no prepare or deletion step runs", ok, text))
+    how, where, log, ws = replay(workflow, job_name, "venv")
+    text = "\n".join(log)
+    ok = (how, where) == ("reached", first_app_env) and (ws / ".venv/bin/python").exists()
+    results.append((f"{workflow} {job_name}: a .venv made by workspace_prepare_command before the record passes", ok,
+                    text))
+    how, where, log, ws = replay(workflow, job_name, "pyc")
+    text = "\n".join(log)
+    left = [path for path in PYC if (ws / path).exists()]
+    ok = (how, where) == ("reached", first_app_env) and not left and (ws / ".venv/bin/python").exists() \
+        and "deleted 1 files in the scratch paths" in text
+    results.append((f"{workflow} {job_name}: .pyc files and app data planted in scratch globs, also by the agents' app "
+                    "after the check, are deleted before the steps with APP_ENV", ok, text + f"\nleft: {left}"))
     for scenario, message in STOPS.items():
         how, where, log, ws = replay(workflow, job_name, scenario)
         text = "\n".join(log)
@@ -2247,6 +2301,50 @@ if [ ! -e "$wsd/uploads/a.bin" ] && [ ! -e "$wsd/node_modules/.cache/b" ]; then
   ok "workspace-check: the scratch paths' untracked files are gone afterwards"
 else
   bad "workspace-check: the scratch paths' untracked files are gone afterwards" "$(ls -R "$wsd/uploads" "$wsd/node_modules/.cache")"
+fi
+# Scratch paths are patterns: **/__pycache__ covers every folder of that name, a plain name what it names and all in
+# it. Their untracked files go; a file git tracks there still counts; the test directory is never deleted from.
+# shellcheck disable=SC2016
+change='mkdir -p "$wsd/lib/__pycache__" "$wsd/tests/__pycache__" "$wsd/data"; echo x > "$wsd/lib/__pycache__/run.cpython-312.pyc"; echo x > "$wsd/tests/__pycache__/a.pyc"; echo x > "$wsd/data/app.db"'
+scratch=$'**/__pycache__\ndata' wsc_case "scratch globs: untracked .pyc files and app data are deleted" 0 "deleted 2 files in the scratch paths"
+if [ ! -e "$wsd/lib/__pycache__/run.cpython-312.pyc" ] && [ ! -e "$wsd/data/app.db" ] && [ -e "$wsd/tests/__pycache__/a.pyc" ]; then
+  ok "workspace-check: a glob reaches nested folders, and never into the test directory"
+else
+  bad "workspace-check: a glob reaches nested folders, and never into the test directory" "$(find "$wsd/lib" "$wsd/data" "$wsd/tests" -type f)"
+fi
+rm -rf "$wsd/tests/__pycache__" "$wsd/data"
+# shellcheck disable=SC2016
+change='echo changed >> "$wsd/lib/run.sh"'
+scratch=lib wsc_case "a tracked file in a scratch path still counts" 1 "changed lib/run.sh"
+git -C "$wsd" checkout -q -- lib/run.sh
+# clean: deletes the scratch paths' untracked files again, with the record's patterns, and needs its digest.
+: > "$work/wsc-direct.out"
+wsc record SCRATCH_PATHS='**/__pycache__'
+mkdir -p "$wsd/lib/__pycache__"
+echo late > "$wsd/lib/__pycache__/late.pyc"
+wsc clean WORKSPACE_DIGEST="$(sed -n 's/^digest=//p' "$work/wsc-direct.out")" SCRATCH_PATHS=
+if [ "$code" -eq 0 ] && [ ! -e "$wsd/lib/__pycache__/late.pyc" ] && grep -qF "deleted 1 files in the scratch paths" "$work/wsc-direct.log"; then
+  ok "workspace-check: clean deletes with the record's scratch paths"
+else
+  bad "workspace-check: clean deletes with the record's scratch paths" "exit $code"$'\n'"$(cat "$work/wsc-direct.log")"
+fi
+wsc clean
+if [ "$code" -eq 2 ] && grep -qF "WORKSPACE_DIGEST is empty" "$work/wsc-direct.log"; then
+  ok "workspace-check: clean needs the record step's digest"
+else
+  bad "workspace-check: clean needs the record step's digest" "exit $code"$'\n'"$(cat "$work/wsc-direct.log")"
+fi
+# A scratch path that names nothing in particular, climbs out, or covers what the job or the agents need is refused
+# before any agent runs.
+refusals=""
+for pattern in '**' '*' '../x' 'a//b' '.git/hooks' '**/.git' '.agentic-qa' 'tests' '*.md' 'results'; do
+  wsc record SCRATCH_PATHS="$pattern"
+  if [ "$code" -ne 2 ] || ! grep -qF "can't be a scratch path" "$work/wsc-direct.log"; then refusals+="$pattern: exit $code; "; fi
+done
+if [ -z "$refusals" ]; then
+  ok "workspace-check: scratch paths that could delete too much are refused"
+else
+  bad "workspace-check: scratch paths that could delete too much are refused" "$refusals"
 fi
 wsc check
 if [ "$code" -eq 2 ] && grep -qF "WORKSPACE_DIGEST is empty" "$work/wsc-direct.log"; then
